@@ -13,16 +13,19 @@ import {
   type AuthDeps,
 } from './authMiddleware.ts';
 import {
+  classifySupercellFailureDetailed,
   computeBattleDedupId,
   fetchBrawlApiWithRetry,
   getBrawlSyncStatus,
   lookupBrawlPlayerByTag,
+  normalizeBrawlToken,
   parseBattlelogItem,
   syncBrawlStarsStats,
   testBrawlStarsApiConnection,
 } from './brawlStarsService.ts';
 import {
   evaluateBattleForMatches,
+  getMatchTrackerStatus,
   resolveMatchTrackerCandidate,
   runMatchTrackerCycle,
 } from './matchTrackerService.ts';
@@ -73,6 +76,14 @@ import {
   resolveTeamVisibility,
   slugifyTeamId,
 } from '../src/lib/organizationHelpers.ts';
+import { assignUserRole, updatePrimaryAdminRole } from './adminGovernanceService.ts';
+import { describeBrawlDiagnostic, resolveBrawlDiagnosticCategory } from '../src/lib/brawlDiagnostics.ts';
+import { classifyMatchResultState } from '../src/lib/competitiveHelpers.ts';
+import {
+  extractManagedMediaId,
+  isManagedProfileMediaUrl,
+  resolveProfileAvatarUrl,
+} from '../src/lib/profileMedia.ts';
 
 type PlainRecord = Record<string, unknown>;
 
@@ -1988,6 +1999,408 @@ test('Organization Helpers preservam equipes legadas e filtram diretório por no
   assert.equal(byLegacyNick.length, 1);
   assert.equal(byLegacyNick[0].uid, 'uid_legacy_3');
 });
+
+test('Fila de resultados a validar aplica RBAC competitivo no backend e classifica estados de partida', async () => {
+  const { db } = createMockFirestore({
+    'users/u_primary': {
+      uid: 'u_primary',
+      displayName: 'Admin Principal',
+      roles: ['primary_admin'],
+      status: 'active',
+    },
+    'admins/u_primary': {
+      uid: 'u_primary',
+      role: 'primary_admin',
+      permissions: ['*'],
+      active: true,
+    },
+    'users/u_del_comp': {
+      uid: 'u_del_comp',
+      displayName: 'Delegado Competitivo',
+      roles: ['delegated_admin'],
+      status: 'active',
+    },
+    'admins/u_del_comp': {
+      uid: 'u_del_comp',
+      role: 'delegated_admin',
+      permissions: ['competitive.manage'],
+      active: true,
+    },
+    'users/u_del_teams': {
+      uid: 'u_del_teams',
+      displayName: 'Delegado Equipes',
+      roles: ['delegated_admin'],
+      status: 'active',
+    },
+    'admins/u_del_teams': {
+      uid: 'u_del_teams',
+      role: 'delegated_admin',
+      permissions: ['teams.manage'],
+      active: true,
+    },
+    'users/u_manager': {
+      uid: 'u_manager',
+      displayName: 'Gestor Alpha',
+      roles: ['manager'],
+      status: 'active',
+    },
+    'users/u_coach': {
+      uid: 'u_coach',
+      displayName: 'Coach Alpha',
+      roles: ['coach'],
+      status: 'active',
+    },
+    'users/u_player': {
+      uid: 'u_player',
+      displayName: 'Jogador Alpha',
+      roles: ['player'],
+      status: 'active',
+    },
+    'users/u_candidate': {
+      uid: 'u_candidate',
+      displayName: 'Candidato Novo',
+      roles: ['candidate'],
+      status: 'active',
+    },
+    'matchTrackerCandidates/cand_1': {
+      matchId: 'match_1',
+      status: 'pending_review',
+      confidence: 0.92,
+      detectedAt: Timestamp.now(),
+      teamAName: 'NXF Alpha',
+      teamBName: 'Rival FC',
+      proposedScoreA: 2,
+      proposedScoreB: 1,
+    },
+    'matchTrackerCandidates/cand_2': {
+      matchId: 'match_2',
+      status: 'confirmed',
+      confidence: 0.95,
+      detectedAt: Timestamp.now(),
+    },
+  });
+
+  const deps: AuthDeps = {
+    verifyIdToken: async (token: string) => ({ uid: token, email: `${token}@nxf.test` }) as never,
+    db,
+  };
+
+  const app = express();
+  const requireAuthMock = createRequireAuth(() => deps);
+  app.get(
+    '/api/match-tracker/status',
+    requireAuthMock,
+    requireCapability((c) => c.canManageCompetitive),
+    async (_req: Request, res: Response) => {
+      const status = await getMatchTrackerStatus(db);
+      res.json(status);
+    }
+  );
+
+  await withServer(app, async (baseUrl) => {
+    // Cargos autorizados: primary_admin, delegated_admin (competitive.manage), manager e coach
+    for (const allowedUid of ['u_primary', 'u_del_comp', 'u_manager', 'u_coach']) {
+      const res = await fetch(`${baseUrl}/api/match-tracker/status`, {
+        headers: { Authorization: `Bearer ${allowedUid}` },
+      });
+      assert.equal(res.status, 200, `${allowedUid} deveria acessar fila de validação`);
+      const body = (await res.json()) as {
+        pendingCandidates: Array<{ id: string }>;
+      };
+      assert.equal(body.pendingCandidates.length, 1);
+      assert.equal(body.pendingCandidates[0].id, 'cand_1');
+    }
+
+    // Cargos sem permissão competitiva: player, candidate e delegated_admin sem competitive.manage
+    for (const blockedUid of ['u_player', 'u_candidate', 'u_del_teams']) {
+      const res = await fetch(`${baseUrl}/api/match-tracker/status`, {
+        headers: { Authorization: `Bearer ${blockedUid}` },
+      });
+      assert.equal(res.status, 403, `${blockedUid} deveria ser bloqueado na fila de validação`);
+    }
+  });
+
+  // Diferenciação clara entre Partida encerrada, Resultado pendente e Resultado validado
+  const completedNoValidation = classifyMatchResultState(
+    {
+      status: 'completed',
+      locked: false,
+      resultSource: 'manual',
+      nxfScore: 2,
+      opponentScore: 1,
+    },
+    0
+  );
+  assert.equal(completedNoValidation.state, 'completed');
+  assert.equal(completedNoValidation.label, 'Partida encerrada');
+
+  const pendingValidation = classifyMatchResultState(
+    {
+      status: 'completed',
+      locked: false,
+      resultSource: 'manual',
+      nxfScore: 2,
+      opponentScore: 0,
+    },
+    1
+  );
+  assert.equal(pendingValidation.state, 'pending_validation');
+  assert.equal(pendingValidation.label, 'Resultado pendente');
+
+  const validatedResult = classifyMatchResultState(
+    {
+      status: 'completed',
+      locked: true,
+      resultSource: 'auto_tracker',
+      nxfScore: 3,
+      opponentScore: 1,
+    },
+    0
+  );
+  assert.equal(validatedResult.state, 'validated');
+  assert.equal(validatedResult.label, 'Resultado validado');
+});
+
+test('Governança protege o último Administrador Principal inclusive em revogações concorrentes e via /roles', async () => {
+  const claimsLog: Array<{ uid: string; claims: Record<string, unknown> }> = [];
+  const revokedTokens: string[] = [];
+  const mockAuth = {
+    async setCustomUserClaims(uid: string, claims: Record<string, unknown> | null) {
+      claimsLog.push({ uid, claims: claims || {} });
+    },
+    async revokeRefreshTokens(uid: string) {
+      revokedTokens.push(uid);
+    },
+  };
+
+  const primaryCaps = resolveServerCapabilities(
+    {
+      uid: 'u_p1',
+      fullName: 'Primary One',
+      displayName: 'Primary One',
+      code: '#NXFP1',
+      roles: ['primary_admin'],
+      status: 'active',
+    },
+    { uid: 'u_p1', role: 'primary_admin', permissions: ['*'], active: true, grantedBy: 'u_p1' }
+  );
+  const actor1 = { uid: 'u_p1', displayName: 'Primary One', capabilities: primaryCaps };
+  const actor2 = { uid: 'u_p2', displayName: 'Primary Two', capabilities: primaryCaps };
+
+  // 1. Conta única de Administrador Principal não pode ser revogada nem rebaixada via /roles
+  const single = createMockFirestore({
+    'systemSettings/global': { primaryAdminCount: 1 },
+    'users/u_p1': { uid: 'u_p1', displayName: 'Primary One', roles: ['primary_admin'], status: 'active' },
+    'admins/u_p1': { uid: 'u_p1', role: 'primary_admin', permissions: ['*'], active: true },
+  });
+
+  const revokeSole = await updatePrimaryAdminRole(single.db, mockAuth, actor1, {
+    targetUid: 'u_p1',
+    action: 'revoke',
+  });
+  assert.equal(revokeSole.ok, false);
+  assert.equal(revokeSole.status, 409);
+  assert.equal(revokeSole.code, 'LAST_PRIMARY');
+  assert.equal((single.store.get('admins/u_p1') as { active?: boolean }).active, true);
+
+  const demoteToCandidate = await assignUserRole(single.db, mockAuth, actor1, {
+    targetUid: 'u_p1',
+    role: 'candidate',
+  });
+  assert.equal(demoteToCandidate.ok, false);
+  assert.equal(demoteToCandidate.status, 409);
+
+  const demoteToDelegated = await assignUserRole(single.db, mockAuth, actor1, {
+    targetUid: 'u_p1',
+    role: 'delegated_admin',
+    delegatedPermissions: ['teams.manage'],
+  });
+  assert.equal(demoteToDelegated.ok, false);
+  assert.equal(demoteToDelegated.status, 409);
+
+  // 2. Dois Administradores Principais disparando revogação simultânea: exatamente 1 sucesso e 1 bloqueio (409)
+  const dual = createMockFirestore({
+    'systemSettings/global': { primaryAdminCount: 2 },
+    'users/u_p1': { uid: 'u_p1', displayName: 'Primary One', roles: ['primary_admin'], status: 'active' },
+    'admins/u_p1': { uid: 'u_p1', role: 'primary_admin', permissions: ['*'], active: true },
+    'users/u_p2': { uid: 'u_p2', displayName: 'Primary Two', roles: ['primary_admin'], status: 'active' },
+    'admins/u_p2': { uid: 'u_p2', role: 'primary_admin', permissions: ['*'], active: true },
+  });
+
+  const [r1, r2] = await Promise.all([
+    updatePrimaryAdminRole(dual.db, mockAuth, actor1, { targetUid: 'u_p2', action: 'revoke' }),
+    updatePrimaryAdminRole(dual.db, mockAuth, actor2, { targetUid: 'u_p1', action: 'revoke' }),
+  ]);
+
+  const succeeded = [r1, r2].filter((r) => r.ok);
+  const blocked = [r1, r2].filter((r) => !r.ok);
+  assert.equal(succeeded.length, 1);
+  assert.equal(blocked.length, 1);
+  assert.equal(blocked[0].status, 409);
+  assert.equal(blocked[0].code, 'LAST_PRIMARY');
+
+  const remainingActive = ['admins/u_p1', 'admins/u_p2'].filter(
+    (k) => (dual.store.get(k) as { active?: boolean }).active === true
+  );
+  assert.equal(remainingActive.length, 1);
+  assert.equal(
+    (dual.store.get('systemSettings/global') as { primaryAdminCount?: number }).primaryAdminCount,
+    1
+  );
+  assert.equal(revokedTokens.length, 1);
+});
+
+test('Diagnóstico Supercell classifica 403/404/429/5xx corretamente e só marca operacional após HTTP 200', async () => {
+  // Sanitização defensiva do token (aspas, quebras de linha e prefixo Bearer duplicado)
+  assert.equal(normalizeBrawlToken(' "Bearer abc.def.ghi\r\n" '), 'abc.def.ghi');
+  assert.equal(normalizeBrawlToken("'eyJhbGciOi'"), 'eyJhbGciOi');
+
+  // Classificação detalhada de falhas Supercell
+  const authInvalid = classifySupercellFailureDetailed(
+    403,
+    JSON.stringify({ reason: 'accessDenied', message: 'Invalid authorization' }),
+    true
+  );
+  assert.equal(authInvalid.category, 'auth_rejected');
+  assert.equal(authInvalid.authFailureKind, 'invalid_authorization');
+
+  const invalidIp = classifySupercellFailureDetailed(
+    403,
+    JSON.stringify({ reason: 'accessDenied.invalidIp', message: 'Invalid authorization: API key does not allow access from IP 1.2.3.4' }),
+    true
+  );
+  assert.equal(invalidIp.category, 'auth_rejected');
+  assert.equal(invalidIp.authFailureKind, 'invalid_ip');
+
+  const notFound = classifySupercellFailureDetailed(404, '{"reason":"notFound"}', false);
+  assert.equal(notFound.category, 'tag_not_found');
+
+  const rateLimited = classifySupercellFailureDetailed(429, '{"reason":"throttled"}', false);
+  assert.equal(rateLimited.category, 'temporary_unavailable');
+
+  const origToken = process.env.BRAWL_STARS_API_TOKEN;
+  const origBaseUrl = process.env.BRAWL_STARS_API_BASE_URL;
+  process.env.BRAWL_STARS_API_TOKEN = '"Bearer token_valido_teste"';
+  process.env.BRAWL_STARS_API_BASE_URL = 'https://proxy.nxf.example/v1';
+
+  try {
+    // 1. Token + proxy configurados SEM sucesso confirmado => aguardando verificação (isOperational = false)
+    const { db } = createMockFirestore({
+      'systemSettings/global': { brawlApiConfigured: false },
+    });
+    const initialStatus = await getBrawlSyncStatus({ db });
+    assert.equal(initialStatus.isOperational, false);
+    assert.equal(initialStatus.diagnosticCategory, 'awaiting_verification');
+
+    // 2. Teste com HTTP 404 (tag inexistente) NUNCA marca operacional
+    const mockFetch404: typeof fetch = async () =>
+      new Response(JSON.stringify({ reason: 'notFound' }), {
+        status: 404,
+        headers: { 'content-type': 'application/json' },
+      });
+    const test404 = await testBrawlStarsApiConnection('#NOPE999', { db, fetchImpl: mockFetch404 });
+    assert.equal(test404.ok, false);
+    assert.equal(test404.brawlApiConfigured, false);
+    assert.equal(test404.diagnosticCategory, 'tag_not_found');
+
+    const statusAfter404 = await getBrawlSyncStatus({ db });
+    assert.equal(statusAfter404.isOperational, false);
+    assert.equal(statusAfter404.brawlApiConfigured, false);
+    assert.equal(statusAfter404.diagnosticCategory, 'tag_not_found');
+
+    // 3. Teste com HTTP 403 Invalid authorization registra última tentativa e mantém não operacional
+    let capturedAuthHeader = '';
+    const mockFetch403: typeof fetch = async (_url, init) => {
+      capturedAuthHeader = String((init?.headers as Record<string, string>)?.Authorization || '');
+      return new Response(
+        JSON.stringify({ reason: 'accessDenied', message: 'Invalid authorization' }),
+        { status: 403, headers: { 'content-type': 'application/json' } }
+      );
+    };
+    const test403 = await testBrawlStarsApiConnection('#2PP', { db, fetchImpl: mockFetch403 });
+    assert.equal(capturedAuthHeader, 'Bearer token_valido_teste');
+    assert.equal(test403.ok, false);
+    assert.equal(test403.diagnosticCategory, 'auth_rejected');
+    assert.equal(test403.authFailureKind, 'invalid_authorization');
+
+    const statusAfter403 = await getBrawlSyncStatus({ db });
+    assert.equal(statusAfter403.isOperational, false);
+    assert.equal(statusAfter403.diagnosticCategory, 'auth_rejected');
+    assert.equal(statusAfter403.authFailureKind, 'invalid_authorization');
+    assert.ok(statusAfter403.lastRunAt);
+    assert.equal(statusAfter403.lastSuccessAt, null);
+
+    // Apresentação unificada (Dashboard + NXF System) reflete o mesmo diagnóstico e próxima ação
+    const diag403 = describeBrawlDiagnostic(statusAfter403);
+    assert.equal(diag403.category, 'auth_rejected');
+    assert.equal(diag403.isOperational, false);
+    assert.equal(resolveBrawlDiagnosticCategory(statusAfter403), 'auth_rejected');
+    assert.match(diag403.nextAction, /Invalid authorization|Render|proxy/i);
+
+    // 4. Somente resposta HTTP 200 real com tag válida marca a integração como operacional
+    const mockFetch200: typeof fetch = async () =>
+      new Response(
+        JSON.stringify({ tag: '#2PP', name: 'FuryLux', trophies: 42000 }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    const test200 = await testBrawlStarsApiConnection('#2PP', { db, fetchImpl: mockFetch200 });
+    assert.equal(test200.ok, true);
+    assert.equal(test200.brawlApiConfigured, true);
+    assert.equal(test200.diagnosticCategory, 'operational');
+
+    const statusAfter200 = await getBrawlSyncStatus({ db });
+    assert.equal(statusAfter200.isOperational, true);
+    assert.equal(statusAfter200.brawlApiConfigured, true);
+    assert.equal(statusAfter200.diagnosticCategory, 'operational');
+    assert.ok(statusAfter200.lastSuccessAt);
+
+    const diag200 = describeBrawlDiagnostic(statusAfter200);
+    assert.equal(diag200.isOperational, true);
+    assert.equal(diag200.statusLabel, 'Operacional');
+  } finally {
+    if (origToken === undefined) delete process.env.BRAWL_STARS_API_TOKEN;
+    else process.env.BRAWL_STARS_API_TOKEN = origToken;
+    if (origBaseUrl === undefined) delete process.env.BRAWL_STARS_API_BASE_URL;
+    else process.env.BRAWL_STARS_API_BASE_URL = origBaseUrl;
+  }
+});
+
+test('Fotos de perfil aceitam apenas mídia interna gerenciada e preservam documentos antigos com banner legado', () => {
+  // Upload interno gerenciado (/api/media/<id>) é aceito
+  assert.equal(resolveProfileAvatarUrl('/api/media/m_12345abc'), '/api/media/m_12345abc');
+  assert.equal(
+    resolveProfileAvatarUrl('https://nxf.onrender.com/api/media/m_9988xyz'),
+    'https://nxf.onrender.com/api/media/m_9988xyz'
+  );
+  assert.equal(isManagedProfileMediaUrl('/api/media/m_12345abc'), true);
+  assert.equal(extractManagedMediaId('/api/media/m_12345abc'), 'm_12345abc');
+
+  // Links externos legados e URLs inválidas retornam null para exibir avatar padrão
+  for (const legacyOrExternal of [
+    '',
+    '   ',
+    'https://i.imgur.com/legacy-avatar.png',
+    'http://example.com/photo.jpg',
+    'data:image/png;base64,AAAA',
+    'javascript:alert(1)',
+  ]) {
+    assert.equal(resolveProfileAvatarUrl(legacyOrExternal), null);
+    assert.equal(isManagedProfileMediaUrl(legacyOrExternal), false);
+    assert.equal(extractManagedMediaId(legacyOrExternal), null);
+  }
+
+  // Documento legado com bannerUrl e avatarUrl externo é tolerado sem erro ou remoção de dados
+  const legacyProfileDoc = {
+    uid: 'uid_legacy_banner',
+    nickname: 'VeteranoNXF',
+    publicRole: 'Jogador Oficial',
+    avatarUrl: 'https://cdn.external.example/old-avatar.png',
+    bannerUrl: 'https://cdn.external.example/old-banner.jpg',
+  };
+  assert.equal(resolveProfileAvatarUrl(legacyProfileDoc.avatarUrl), null);
+  assert.equal(legacyProfileDoc.bannerUrl, 'https://cdn.external.example/old-banner.jpg');
+});
+
 
 
 

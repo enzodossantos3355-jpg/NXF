@@ -23,6 +23,7 @@ import {
 } from 'firebase/firestore';
 import { db } from '../../lib/firebase';
 import { apiFetch } from '../../lib/apiClient';
+import { resolveProfileAvatarUrl } from '../../lib/profileMedia';
 import { useAuth } from '../../context/AuthContext';
 import { EmptyState, LoadingSkeleton } from '../../components/common/StateViews';
 import { BLUEPRINT_LIMITS, type PublicProfile } from '../../types/nxf';
@@ -302,22 +303,25 @@ export function EntryPage() {
                       }}
                       className="group bg-[#15151A] hover:bg-[#202027] border border-white/8 hover:border-[#DC172B]/70 rounded-lg p-5 text-left transition-colors flex flex-col items-center text-center gap-3"
                     >
-                      {profile.avatarUrl ? (
-                        <img
-                          src={profile.avatarUrl}
-                          alt={profile.nickname || profile.publicRole}
-                          referrerPolicy="no-referrer"
-                          className="w-20 h-20 rounded-full object-cover border border-white/10"
-                        />
-                      ) : (
-                        <div className="w-20 h-20 rounded-full bg-[#202027] border border-white/10 flex items-center justify-center">
-                          {isAdminProfile ? (
-                            <Shield className="w-8 h-8 text-[#EF3340]" />
-                          ) : (
-                            <Users className="w-7 h-7 text-[#A1A1AA]" />
-                          )}
-                        </div>
-                      )}
+                      {(() => {
+                        const managedAvatar = resolveProfileAvatarUrl(profile.avatarUrl);
+                        return managedAvatar ? (
+                          <img
+                            src={managedAvatar}
+                            alt={profile.nickname || profile.publicRole}
+                            referrerPolicy="no-referrer"
+                            className="w-20 h-20 rounded-full object-cover border border-white/10"
+                          />
+                        ) : (
+                          <div className="w-20 h-20 rounded-full bg-[#202027] border border-white/10 flex items-center justify-center">
+                            {isAdminProfile ? (
+                              <Shield className="w-8 h-8 text-[#EF3340]" />
+                            ) : (
+                              <Users className="w-7 h-7 text-[#A1A1AA]" />
+                            )}
+                          </div>
+                        );
+                      })()}
                       <div className="space-y-0.5 min-w-0 w-full">
                         <p className="text-sm font-bold text-white truncate">
                           {profile.nickname}
@@ -408,18 +412,21 @@ export function EntryPage() {
 
           {selectedProfile ? (
             <div className="flex items-center gap-3.5 pb-4 border-b border-white/8">
-              {selectedProfile.avatarUrl ? (
-                <img
-                  src={selectedProfile.avatarUrl}
-                  alt={selectedProfile.nickname || selectedProfile.publicRole}
-                  referrerPolicy="no-referrer"
-                  className="w-12 h-12 rounded-full object-cover border border-white/10"
-                />
-              ) : (
-                <div className="w-12 h-12 rounded-full bg-[#202027] flex items-center justify-center font-bold text-white">
-                  {selectedProfile.nickname.slice(0, 1).toUpperCase()}
-                </div>
-              )}
+              {(() => {
+                const managedAvatar = resolveProfileAvatarUrl(selectedProfile.avatarUrl);
+                return managedAvatar ? (
+                  <img
+                    src={managedAvatar}
+                    alt={selectedProfile.nickname || selectedProfile.publicRole}
+                    referrerPolicy="no-referrer"
+                    className="w-12 h-12 rounded-full object-cover border border-white/10"
+                  />
+                ) : (
+                  <div className="w-12 h-12 rounded-full bg-[#202027] flex items-center justify-center font-bold text-white">
+                    {selectedProfile.nickname.slice(0, 1).toUpperCase()}
+                  </div>
+                );
+              })()}
               <div>
                 <h2 className="text-lg font-bold text-white">
                   {selectedProfile.nickname}

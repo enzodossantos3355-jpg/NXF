@@ -1,15 +1,20 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   Award,
   BarChart3,
+  CalendarClock,
   Check,
+  CheckCircle2,
+  ChevronLeft,
   ChevronRight,
   Lock,
   Plus,
   Radar,
   RefreshCw,
   Search,
+  Swords,
   Trophy,
   X,
 } from 'lucide-react';
@@ -26,7 +31,16 @@ import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { apiFetch } from '../../lib/apiClient';
 import { useAuth } from '../../context/AuthContext';
 import { formatFirestoreDate } from '../../lib/permissions';
-import { EmptyState } from '../../components/common/StateViews';
+import {
+  classifyMatchResultState,
+  fetchMatchTrackerStatus,
+  type MatchTrackerStatusResponse,
+} from '../../lib/competitiveService';
+import {
+  EmptyState,
+  ErrorState,
+  LoadingSkeleton,
+} from '../../components/common/StateViews';
 import type {
   AdditionalTiebreakerPolicy,
   BrawlerStatSummary,
@@ -44,20 +58,9 @@ import type {
   TournamentParticipant,
 } from '../../types/nxf';
 
-type ActiveTab = 'tournaments' | 'tracker' | 'intelligence';
-
-interface TrackerStatusResponse {
-  running: boolean;
-  lastRunAtMs: number | null;
-  lastStatus: string;
-  lastError: string | null;
-  lastPolledPlayers: number;
-  lastNewBattles: number;
-  lastAutoRegisteredGames: number;
-  lastPendingConfirmations: number;
-  pendingCandidates: MatchTrackerCandidate[];
-  logs: BrawlSyncLog[];
-}
+type ActiveTab = 'tournaments' | 'matches' | 'validation' | 'intelligence';
+type CreateStep = 1 | 2 | 3 | 4;
+type MatchFilter = 'all' | 'active' | 'pending' | 'completed' | 'standalone';
 
 interface AnalyticsSummaryResponse {
   orgBrawlers: BrawlerStatSummary[];
@@ -95,16 +98,85 @@ const STAGE_LABELS: Record<string, string> = {
   completed: 'Encerrado',
 };
 
+const CREATE_STEPS: Array<{ id: CreateStep; title: string; subtitle: string }> = [
+  { id: 1, title: 'Formato e regras', subtitle: 'Nome, grupos, MD3/MD5/MD7 e desempate' },
+  { id: 2, title: 'Participantes', subtitle: 'Equipes NXF e convidadas com Brawl Tags' },
+  { id: 3, title: 'Calendário', subtitle: 'Datas previstas de início e encerramento' },
+  { id: 4, title: 'Revisão', subtitle: 'Conferência final antes da criação' },
+];
+
+function getNextStageHint(tournament: Tournament): {
+  title: string;
+  detail: string;
+  actionLabel: string | null;
+} {
+  const stage = tournament.currentStage || 'registration';
+  if (stage === 'registration') {
+    return {
+      title: 'Gerar fase de grupos',
+      detail: 'Distribui os participantes nos grupos configurados e cria os confrontos em turno único.',
+      actionLabel: `Gerar Grupos e Confrontos ${tournament.rules?.groupMatchFormat ?? 'MD3'}`,
+    };
+  }
+  if (stage === 'groups') {
+    const needsCustom = (tournament.groups?.length || 0) > 2;
+    return {
+      title: 'Concluir grupos e avançar para playoffs',
+      detail: needsCustom
+        ? 'Confirme o chaveamento administrativo abaixo e avance para travar a fase de grupos.'
+        : 'Finalize os confrontos dos grupos, confira a classificação e gere os playoffs.',
+      actionLabel: `Encerrar Grupos e Gerar Playoffs ${tournament.rules?.playoffMatchFormat ?? 'MD5'}`,
+    };
+  }
+  if (stage === 'playoffs') {
+    return {
+      title: 'Avançar para a Grande Final',
+      detail: 'Encerre todas as séries de playoffs para travar a chave e gerar a Grande Final.',
+      actionLabel: `Gerar Grande Final ${tournament.rules?.finalMatchFormat ?? 'MD5'}`,
+    };
+  }
+  if (stage === 'final') {
+    return {
+      title: 'Consagrar campeão oficial',
+      detail: 'Com a Grande Final decidida, encerre o campeonato e registre o campeão oficial.',
+      actionLabel: 'Consagrar Campeão e Encerrar',
+    };
+  }
+  return {
+    title: 'Campeonato concluído',
+    detail: tournament.championTeamName
+      ? `Campeão oficial registrado: ${tournament.championTeamName}.`
+      : 'Todas as etapas do torneio foram encerradas e travadas.',
+    actionLabel: null,
+  };
+}
+
 export function CompetitiveAdminPage() {
   const { firebaseUser, capabilities } = useAuth();
-  const [activeTab, setActiveTab] = useState<ActiveTab>('tournaments');
+  const [searchParams, setSearchParams] = useSearchParams();
+
+  const rawTab = searchParams.get('tab');
+  const activeTab: ActiveTab =
+    rawTab === 'matches' ||
+    rawTab === 'validation' ||
+    rawTab === 'intelligence' ||
+    rawTab === 'tournaments'
+      ? rawTab
+      : rawTab === 'tracker'
+        ? 'validation'
+        : 'tournaments';
+
+  const setActiveTab = (tab: ActiveTab) => {
+    setSearchParams({ tab }, { replace: true });
+  };
 
   const [teams, setTeams] = useState<Team[]>([]);
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
   const [matches, setMatches] = useState<Match[]>([]);
   const [selectedTournamentId, setSelectedTournamentId] = useState<string>('');
 
-  // Criação de campeonato completo (padrão NXF configurável)
+  // Criação de campeonato estruturada em 4 etapas
+  const [createStep, setCreateStep] = useState<CreateStep>(1);
   const [tName, setTName] = useState('');
   const [tDesc, setTDesc] = useState('');
   const [tGroupCount, setTGroupCount] = useState(2);
@@ -129,22 +201,32 @@ export function CompetitiveAdminPage() {
     { slot: 'QF4', label: 'Quartas 4', teamAKey: 'D:1', teamBKey: 'C:2', format: 'MD5' },
   ]);
 
-  // Resolução manual de empate por grupo (id1,id2,...)
+  // Resolução manual de empate por grupo
   const [manualTieOrderByGroup, setManualTieOrderByGroup] = useState<Record<string, string[]>>({});
 
-  // Partida avulsa (funcionalidade preservada)
+  // Partida avulsa + filtro da aba Partidas
+  const [matchFilter, setMatchFilter] = useState<MatchFilter>('all');
   const [mTeamId, setMTeamId] = useState('');
   const [mOpponent, setMOpponent] = useState('');
   const [mTournamentName, setMTournamentName] = useState('');
   const [mFormat, setMFormat] = useState<MatchFormat>('MD5');
   const [mDate, setMDate] = useState('');
 
-  // NXF Match Tracker
-  const [trackerStatus, setTrackerStatus] = useState<TrackerStatusResponse | null>(null);
+  // Fila de validação (NXF Match Tracker) com estados explícitos loading / ready / error
+  const [trackerQueryState, setTrackerQueryState] = useState<
+    | { status: 'loading' }
+    | { status: 'ready'; data: MatchTrackerStatusResponse }
+    | { status: 'error'; message: string }
+    | { status: 'forbidden' }
+  >({ status: 'loading' });
   const [trackerBusy, setTrackerBusy] = useState(false);
 
-  // Inteligência Brawl Stars
-  const [analytics, setAnalytics] = useState<AnalyticsSummaryResponse | null>(null);
+  // Inteligência Brawl Stars com estados explícitos
+  const [analyticsState, setAnalyticsState] = useState<
+    | { status: 'loading' }
+    | { status: 'ready'; data: AnalyticsSummaryResponse }
+    | { status: 'error'; message: string }
+  >({ status: 'loading' });
   const [lookupTag, setLookupTag] = useState('');
   const [lookupResult, setLookupResult] = useState<PlayerLookupResponse['player'] | null>(null);
   const [intelBusy, setIntelBusy] = useState(false);
@@ -170,7 +252,8 @@ export function CompetitiveAdminPage() {
         const list = s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Tournament, 'id'>) }));
         setTournaments(list);
         if (!selectedTournamentId && list.length > 0) {
-          setSelectedTournamentId(list[0].id);
+          const activeFirst = list.find((t) => t.currentStage !== 'completed') || list[0];
+          setSelectedTournamentId(activeFirst.id);
         }
       },
       () => {}
@@ -188,28 +271,71 @@ export function CompetitiveAdminPage() {
   }, [mTeamId, selectedTournamentId]);
 
   const loadTrackerStatus = useCallback(async () => {
-    if (!capabilities.canManageCompetitive) return;
+    if (!capabilities.canManageCompetitive) {
+      setTrackerQueryState({ status: 'forbidden' });
+      return;
+    }
+    setTrackerQueryState({ status: 'loading' });
     try {
-      const res = await apiFetch<TrackerStatusResponse>('/api/match-tracker/status');
-      setTrackerStatus(res);
-    } catch {
-      // Backend indisponível ou sem permissão
+      const res = await fetchMatchTrackerStatus();
+      setTrackerQueryState({ status: 'ready', data: res });
+    } catch (err) {
+      setTrackerQueryState({
+        status: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Falha ao consultar a fila de validação no servidor.',
+      });
     }
   }, [capabilities.canManageCompetitive]);
 
   const loadAnalytics = useCallback(async () => {
+    setAnalyticsState({ status: 'loading' });
     try {
       const res = await apiFetch<AnalyticsSummaryResponse>('/api/brawl/analytics');
-      setAnalytics(res);
-    } catch {
-      // Backend indisponível
+      setAnalyticsState({ status: 'ready', data: res });
+    } catch (err) {
+      setAnalyticsState({
+        status: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Não foi possível carregar os dados de Inteligência Brawl.',
+      });
     }
   }, []);
 
+  // Carrega a fila autorizada no mount (para diferenciar estado de partidas e badge da aba)
   useEffect(() => {
-    if (activeTab === 'tracker') void loadTrackerStatus();
-    if (activeTab === 'intelligence') void loadAnalytics();
-  }, [activeTab, loadTrackerStatus, loadAnalytics]);
+    if (firebaseUser && capabilities.canManageCompetitive) {
+      void loadTrackerStatus();
+    } else {
+      setTrackerQueryState({ status: 'forbidden' });
+    }
+  }, [firebaseUser, capabilities.canManageCompetitive, loadTrackerStatus]);
+
+  useEffect(() => {
+    if (activeTab === 'validation' && capabilities.canManageCompetitive) {
+      void loadTrackerStatus();
+    }
+    if (activeTab === 'intelligence') {
+      void loadAnalytics();
+    }
+  }, [activeTab, capabilities.canManageCompetitive, loadTrackerStatus, loadAnalytics]);
+
+  const trackerStatus = trackerQueryState.status === 'ready' ? trackerQueryState.data : null;
+
+  const pendingByMatchId = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!trackerStatus) return map;
+    for (const cand of trackerStatus.pendingCandidates) {
+      if (cand.matchId) {
+        map.set(cand.matchId, (map.get(cand.matchId) || 0) + 1);
+      }
+    }
+    return map;
+  }, [trackerStatus]);
 
   const selectedTournament = useMemo(
     () => tournaments.find((t) => t.id === selectedTournamentId) || tournaments[0] || null,
@@ -223,10 +349,24 @@ export function CompetitiveAdminPage() {
       .sort((a, b) => (a.round || 0) - (b.round || 0));
   }, [matches, selectedTournament]);
 
-  const standaloneMatches = useMemo(
-    () => matches.filter((m) => !m.tournamentId || m.stage === 'standalone'),
-    [matches]
-  );
+  const filteredMatches = useMemo(() => {
+    return matches.filter((m) => {
+      const stateInfo = classifyMatchResultState(m, pendingByMatchId.get(m.id) || 0);
+      if (matchFilter === 'standalone') {
+        return !m.tournamentId || m.stage === 'standalone';
+      }
+      if (matchFilter === 'active') {
+        return stateInfo.state === 'live' || stateInfo.state === 'scheduled';
+      }
+      if (matchFilter === 'pending') {
+        return stateInfo.state === 'pending_validation';
+      }
+      if (matchFilter === 'completed') {
+        return stateInfo.state === 'completed' || stateInfo.state === 'validated';
+      }
+      return true;
+    });
+  }, [matches, matchFilter, pendingByMatchId]);
 
   const toggleParticipantTeam = (teamId: string) => {
     setSelectedParticipantIds((prev) =>
@@ -237,7 +377,10 @@ export function CompetitiveAdminPage() {
   const handleAddGuestParticipant = () => {
     const cleanName = guestTeamName.trim();
     if (cleanName.length < 2) return;
-    const id = `ext_${cleanName.toLowerCase().replace(/[^a-z0-9]+/g, '_').slice(0, 24)}_${guestParticipants.length + 1}`;
+    const id = `ext_${cleanName
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '_')
+      .slice(0, 24)}_${guestParticipants.length + 1}`;
     const tags = guestTeamTags
       .split(/[,;\s]+/)
       .map((t) => t.trim().toUpperCase())
@@ -252,7 +395,11 @@ export function CompetitiveAdminPage() {
 
   const handleCreateTournament = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!tName.trim()) return;
+    if (!tName.trim()) {
+      setErrorMsg('Informe o nome do campeonato na etapa Formato e regras.');
+      setCreateStep(1);
+      return;
+    }
     setActionBusy(true);
     setErrorMsg('');
     setFeedback('');
@@ -299,8 +446,11 @@ export function CompetitiveAdminPage() {
       setSelectedTournamentId(res.id);
       setTName('');
       setTDesc('');
+      setTStartDate('');
+      setTEndDate('');
       setSelectedParticipantIds([]);
       setGuestParticipants([]);
+      setCreateStep(1);
       setFeedback('Campeonato criado no backend com o regulamento NXF configurado.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Falha ao criar campeonato.');
@@ -349,7 +499,11 @@ export function CompetitiveAdminPage() {
     }
   };
 
-  const handleSaveManualTiebreak = async (tournamentId: string, groupName: string, orderedIds: string[]) => {
+  const handleSaveManualTiebreak = async (
+    tournamentId: string,
+    groupName: string,
+    orderedIds: string[]
+  ) => {
     setActionBusy(true);
     setErrorMsg('');
     setFeedback('');
@@ -362,7 +516,9 @@ export function CompetitiveAdminPage() {
           },
         },
       });
-      setFeedback(`Desempate administrativo registrado para o Grupo ${groupName} e tabela recalculada.`);
+      setFeedback(
+        `Desempate administrativo registrado para o Grupo ${groupName} e tabela recalculada.`
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Erro ao registrar desempate.');
     } finally {
@@ -415,7 +571,11 @@ export function CompetitiveAdminPage() {
         },
       });
       setFeedback(
-        `Placar atualizado (${match.teamAName || match.teamName} ${res.teamAScore} × ${res.teamBScore} ${match.teamBName || match.opponentName})${res.status === 'completed' ? ' — Confronto encerrado e classificação atualizada!' : ''}.`
+        `Placar atualizado (${match.teamAName || match.teamName} ${res.teamAScore} × ${
+          res.teamBScore
+        } ${match.teamBName || match.opponentName})${
+          res.status === 'completed' ? ' — Confronto encerrado e classificação atualizada.' : ''
+        }.`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Falha ao atualizar placar.');
@@ -493,10 +653,12 @@ export function CompetitiveAdminPage() {
       }>('/api/match-tracker/run', { method: 'POST' });
       await loadTrackerStatus();
       if (res.skipped) {
-        setFeedback(`Match Tracker não executado: ${res.error || res.reason || 'sem torneios ativos'}.`);
+        setFeedback(
+          `Match Tracker não executado: ${res.error || res.reason || 'sem torneios ativos'}.`
+        );
       } else {
         setFeedback(
-          `Match Tracker concluído: ${res.polledPlayers} jogador(es) verificado(s), ${res.newBattles} nova(s) batalha(s), ${res.autoRegisteredGames} jogo(s) registrado(s) automaticamente e ${res.pendingConfirmations} enviado(s) para fila de revisão.`
+          `Match Tracker concluído: ${res.polledPlayers} jogador(es) verificado(s), ${res.newBattles} nova(s) batalha(s), ${res.autoRegisteredGames} jogo(s) registrado(s) automaticamente e ${res.pendingConfirmations} enviado(s) para revisão.`
         );
       }
     } catch (err) {
@@ -568,7 +730,9 @@ export function CompetitiveAdminPage() {
       await loadAnalytics();
       if (res.ok) {
         setFeedback(
-          `Sincronização concluída: ${res.syncedCount} jogador(es), ${res.newBattlesCount ?? 0} nova(s) batalha(s) no battlelog, ${res.errorCount} erro(s).`
+          `Sincronização concluída: ${res.syncedCount} jogador(es), ${
+            res.newBattlesCount ?? 0
+          } nova(s) batalha(s) no battlelog, ${res.errorCount} erro(s).`
         );
       } else {
         setErrorMsg(res.error || 'Sincronização retornou falhas.');
@@ -589,39 +753,80 @@ export function CompetitiveAdminPage() {
     setManualTieOrderByGroup((prev) => ({ ...prev, [groupName]: next }));
   };
 
+  const totalSelectedParticipants = selectedParticipantIds.length + guestParticipants.length;
+
+  const renderMatchStateLine = (match: Match) => {
+    const pendingCount = pendingByMatchId.get(match.id) || 0;
+    const state = classifyMatchResultState(match, pendingCount);
+    const toneClass =
+      state.tone === 'success'
+        ? 'text-emerald-400'
+        : state.tone === 'warning'
+          ? 'text-amber-400'
+          : state.tone === 'danger'
+            ? 'text-[#EF3340]'
+            : 'text-[#A1A1AA]';
+    return (
+      <span className={`inline-flex items-center gap-1 font-semibold ${toneClass}`}>
+        {state.state === 'validated' && <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />}
+        {state.state === 'pending_validation' && <AlertTriangle className="w-3.5 h-3.5 shrink-0" />}
+        {match.locked && state.state !== 'validated' && <Lock className="w-3 h-3 shrink-0" />}
+        <span>{state.label}</span>
+      </span>
+    );
+  };
+
   return (
     <div className="space-y-6">
-      {/* Cabeçalho & Navegação por Abas */}
-      <div className="flex flex-col lg:flex-row lg:items-end justify-between gap-4 border-b border-white/8 pb-4">
-        <div>
-          <h1 className="font-display text-3xl font-bold text-white">Central Competitiva NXF</h1>
-          <p className="text-xs text-[#A1A1AA]">
-            Campeonatos em fase de grupos MD3 e playoffs MD5, classificação oficial no backend, NXF Match Tracker e Inteligência Brawl Stars.
+      {/* Cabeçalho & Navegação em 4 Abas */}
+      <div className="border-b border-white/8 pb-4 space-y-4">
+        <div className="space-y-1">
+          <h1 className="font-display text-3xl sm:text-4xl font-bold text-white leading-tight">
+            Central Competitiva
+          </h1>
+          <p className="text-sm text-[#A1A1AA]">
+            Gestão de campeonatos, registro de partidas, fila de validação de resultados e inteligência Brawl Stars.
           </p>
         </div>
 
-        <div className="inline-flex items-center gap-1 p-1 bg-[#15151A] border border-white/10 rounded-md self-start">
+        <div
+          role="tablist"
+          aria-label="Seções da Central Competitiva"
+          className="flex flex-wrap gap-2"
+        >
           {(
             [
-              { id: 'tournaments', label: 'Campeonatos & Grupos', icon: Trophy },
-              { id: 'tracker', label: 'NXF Match Tracker', icon: Radar },
+              { id: 'tournaments', label: 'Campeonatos', icon: Trophy },
+              { id: 'matches', label: 'Partidas', icon: Swords },
+              {
+                id: 'validation',
+                label:
+                  trackerQueryState.status === 'ready' &&
+                  trackerQueryState.data.pendingCandidates.length > 0
+                    ? `Resultados a validar (${trackerQueryState.data.pendingCandidates.length})`
+                    : 'Resultados a validar',
+                icon: Radar,
+              },
               { id: 'intelligence', label: 'Inteligência Brawl', icon: BarChart3 },
             ] as const
           ).map((tab) => {
             const Icon = tab.icon;
+            const isActive = activeTab === tab.id;
             return (
               <button
                 key={tab.id}
                 type="button"
+                role="tab"
+                aria-selected={isActive}
                 onClick={() => setActiveTab(tab.id)}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded transition-colors whitespace-nowrap ${
-                  activeTab === tab.id
-                    ? 'bg-[#DC172B] text-white'
-                    : 'text-[#A1A1AA] hover:text-white'
+                className={`inline-flex items-center gap-2 px-4 min-h-[42px] text-xs font-semibold rounded-md border transition-colors whitespace-nowrap ${
+                  isActive
+                    ? 'bg-[#DC172B] border-[#DC172B] text-white'
+                    : 'bg-[#15151A] border-white/10 text-[#A1A1AA] hover:text-white hover:bg-[#202027]'
                 }`}
               >
                 <Icon className="w-3.5 h-3.5" />
-                {tab.label}
+                <span>{tab.label}</span>
               </button>
             );
           })}
@@ -629,32 +834,37 @@ export function CompetitiveAdminPage() {
       </div>
 
       {feedback && (
-        <div className="p-3 bg-[#15151A] border border-white/15 rounded text-xs text-white">
+        <div className="p-3.5 bg-[#15151A] border border-white/15 rounded-md text-xs text-white">
           {feedback}
         </div>
       )}
       {errorMsg && (
-        <div className="p-3 bg-[#DC172B]/15 border border-[#DC172B]/50 rounded text-xs text-white">
+        <div className="p-3.5 bg-[#DC172B]/15 border border-[#DC172B]/50 rounded-md text-xs text-white">
           {errorMsg}
         </div>
       )}
 
       {/* ===================================================================== */}
-      {/* ABA 1: CAMPEONATOS, GRUPOS, CLASSIFICAÇÃO & PLAYOFFS                 */}
+      {/* ABA 1: CAMPEONATOS                                                    */}
       {/* ===================================================================== */}
       {activeTab === 'tournaments' && (
         <div className="space-y-8">
-          {/* Painel de Controle do Campeonato Selecionado */}
           <section className="space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <h2 className="font-display text-2xl font-bold text-white">
-                Campeonatos Ativos ({tournaments.length})
-              </h2>
+              <div>
+                <h2 className="font-display text-2xl font-bold text-white">
+                  Campeonato em Foco ({tournaments.length})
+                </h2>
+                <p className="text-xs text-[#A1A1AA]">
+                  Acompanhe a etapa atual, tabelas de classificação e execute a próxima ação disponível.
+                </p>
+              </div>
               {tournaments.length > 0 && (
                 <select
+                  aria-label="Selecionar campeonato"
                   value={selectedTournament?.id || ''}
                   onChange={(e) => setSelectedTournamentId(e.target.value)}
-                  className="bg-[#15151A] border border-white/12 rounded px-3 py-2 text-xs text-white"
+                  className="min-h-[40px] bg-[#15151A] border border-white/12 rounded-md px-3 py-2 text-xs text-white"
                 >
                   {tournaments.map((t) => (
                     <option key={t.id} value={t.id}>
@@ -668,503 +878,538 @@ export function CompetitiveAdminPage() {
             {!selectedTournament ? (
               <EmptyState
                 title="Nenhum campeonato configurado"
-                description="Crie um campeonato abaixo com as regras oficiais NXF (grupos MD3, turno único, top 2 para playoffs MD5)."
+                description="Crie um campeonato abaixo seguindo as 4 etapas (Formato e regras, Participantes, Calendário e Revisão)."
               />
             ) : (
-              <div className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-6">
-                {/* Resumo do Campeonato & Ações de Fase */}
-                <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-white/8 pb-4">
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-[#EF3340] font-semibold">
-                      <span>{STAGE_LABELS[selectedTournament.currentStage || 'registration']}</span>
-                      <span className="text-[#71717A]">·</span>
-                      <span className="text-[#A1A1AA] font-mono-tabular">
-                        {selectedTournament.rules?.groupCount ?? 2} grupos ×{' '}
-                        {selectedTournament.rules?.teamsPerGroup ?? 4} equipes
-                      </span>
-                      <span className="text-[#71717A]">·</span>
-                      <span className="text-[#A1A1AA]">
-                        Grupos {selectedTournament.rules?.groupMatchFormat ?? 'MD3'} · Playoffs{' '}
-                        {selectedTournament.rules?.playoffMatchFormat ?? 'MD5'}
-                      </span>
-                      {selectedTournament.lockedStages && selectedTournament.lockedStages.length > 0 && (
-                        <span className="inline-flex items-center gap-1 text-[#A1A1AA]">
-                          <Lock className="w-3 h-3" /> Travado:{' '}
-                          {selectedTournament.lockedStages.join(', ')}
-                        </span>
-                      )}
-                    </div>
-                    <h3 className="font-display text-2xl font-bold text-white">
-                      {selectedTournament.name}
-                    </h3>
-                    {selectedTournament.description && (
-                      <p className="text-xs text-[#A1A1AA]">{selectedTournament.description}</p>
-                    )}
-                    <p className="text-[11px] text-[#71717A]">
-                      Vitória = {selectedTournament.rules?.winPoints ?? 3} pts · Derrota ={' '}
-                      {selectedTournament.rules?.lossPoints ?? 0} pts · Desempate: 1) Pontos 2) Confronto Direto 3) Vitórias
-                      {selectedTournament.rules?.additionalTiebreaker &&
-                      selectedTournament.rules.additionalTiebreaker !== 'none'
-                        ? ` 4) ${selectedTournament.rules.additionalTiebreaker}`
-                        : ' 4) Decisão administrativa'}
-                    </p>
-                  </div>
-
-                  {capabilities.canManageCompetitive && (
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {(selectedTournament.currentStage === 'registration' ||
-                        !selectedTournament.currentStage) && (
-                        <button
-                          type="button"
-                          disabled={actionBusy}
-                          onClick={() => void handleGenerateGroups(selectedTournament.id)}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 rounded text-xs font-semibold text-white"
-                        >
-                          Gerar Grupos e Confrontos MD3
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                      {selectedTournament.currentStage === 'groups' && (
-                        <>
-                          <button
-                            type="button"
-                            disabled={actionBusy}
-                            onClick={() => void handleRecalculateStandings(selectedTournament.id)}
-                            className="inline-flex items-center gap-1.5 px-3 py-2 bg-[#202027] hover:bg-[#2B2B35] border border-white/10 rounded text-xs font-medium text-white"
-                          >
-                            <RefreshCw className="w-3.5 h-3.5" />
-                            Recalcular Tabela
-                          </button>
-                          <button
-                            type="button"
-                            disabled={actionBusy}
-                            onClick={() => void handleAdvanceStage(selectedTournament)}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 rounded text-xs font-semibold text-white"
-                          >
-                            Encerrar Grupos e Gerar Playoffs MD5
-                            <ChevronRight className="w-3.5 h-3.5" />
-                          </button>
-                        </>
-                      )}
-                      {selectedTournament.currentStage === 'playoffs' && (
-                        <button
-                          type="button"
-                          disabled={actionBusy}
-                          onClick={() => void handleAdvanceStage(selectedTournament)}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 rounded text-xs font-semibold text-white"
-                        >
-                          Gerar Grande Final MD5
-                          <ChevronRight className="w-3.5 h-3.5" />
-                        </button>
-                      )}
-                      {selectedTournament.currentStage === 'final' && (
-                        <button
-                          type="button"
-                          disabled={actionBusy}
-                          onClick={() => void handleAdvanceStage(selectedTournament)}
-                          className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 rounded text-xs font-semibold text-white"
-                        >
-                          <Award className="w-3.5 h-3.5" />
-                          Consagrar Campeão e Encerrar
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-
-                {selectedTournament.championTeamName && (
-                  <div className="bg-[#0D0D10] border border-[#DC172B]/50 rounded-md p-4 flex items-center gap-3">
-                    <Award className="w-6 h-6 text-[#EF3340]" />
-                    <div>
-                      <p className="text-[11px] uppercase tracking-wider text-[#A1A1AA]">
-                        Campeão Oficial do Torneio
-                      </p>
-                      <p className="text-lg font-bold text-white">
-                        {selectedTournament.championTeamName}
-                      </p>
-                    </div>
-                  </div>
-                )}
-
-                {/* Definição Administrativa de Chaveamento (obrigatória quando >2 grupos) */}
-                {capabilities.canManageCompetitive &&
-                  selectedTournament.currentStage === 'groups' &&
-                  (selectedTournament.groups?.length || 0) > 2 && (
-                    <div className="bg-[#0D0D10] border border-[#D97706]/40 rounded-md p-4 space-y-3">
-                      <div className="flex items-center justify-between">
-                        <p className="text-xs font-semibold text-white flex items-center gap-2">
-                          <AlertTriangle className="w-4 h-4 text-[#D97706]" />
-                          Chaveamento Administrativo Obrigatório ({selectedTournament.groups?.length} grupos)
+              (() => {
+                const nextHint = getNextStageHint(selectedTournament);
+                return (
+                  <div className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-6">
+                    {/* Destaque do Campeonato Ativo + Próxima Ação */}
+                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 border-b border-white/8 pb-5">
+                      <div className="lg:col-span-2 space-y-2">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                          <span className="font-semibold text-[#EF3340]">
+                            Etapa atual: {STAGE_LABELS[selectedTournament.currentStage || 'registration']}
+                          </span>
+                          <span className="text-[#71717A]">·</span>
+                          <span className="text-[#A1A1AA] font-mono-tabular">
+                            {selectedTournament.rules?.groupCount ?? 2} grupos ×{' '}
+                            {selectedTournament.rules?.teamsPerGroup ?? 4} equipes
+                          </span>
+                          <span className="text-[#71717A]">·</span>
+                          <span className="text-[#A1A1AA]">
+                            Grupos {selectedTournament.rules?.groupMatchFormat ?? 'MD3'} · Playoffs{' '}
+                            {selectedTournament.rules?.playoffMatchFormat ?? 'MD5'} · Final{' '}
+                            {selectedTournament.rules?.finalMatchFormat ?? 'MD5'}
+                          </span>
+                          {selectedTournament.lockedStages &&
+                            selectedTournament.lockedStages.length > 0 && (
+                              <span className="inline-flex items-center gap-1 text-[#A1A1AA]">
+                                <Lock className="w-3 h-3" /> Travado:{' '}
+                                {selectedTournament.lockedStages.join(', ')}
+                              </span>
+                            )}
+                        </div>
+                        <h3 className="font-display text-2xl sm:text-3xl font-bold text-white">
+                          {selectedTournament.name}
+                        </h3>
+                        {selectedTournament.description && (
+                          <p className="text-xs text-[#A1A1AA] leading-relaxed">
+                            {selectedTournament.description}
+                          </p>
+                        )}
+                        <p className="text-[11px] text-[#71717A]">
+                          Vitória = {selectedTournament.rules?.winPoints ?? 3} pts · Derrota ={' '}
+                          {selectedTournament.rules?.lossPoints ?? 0} pts · Desempate: 1) Pontos 2) Confronto Direto 3) Vitórias
+                          {selectedTournament.rules?.additionalTiebreaker &&
+                          selectedTournament.rules.additionalTiebreaker !== 'none'
+                            ? ` 4) ${selectedTournament.rules.additionalTiebreaker}`
+                            : ' 4) Decisão administrativa'}
                         </p>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setCustomBracket((prev) => [
-                              ...prev,
-                              {
-                                slot: `P${prev.length + 1}`,
-                                label: `Confronto ${prev.length + 1}`,
-                                teamAKey: 'A:1',
-                                teamBKey: 'B:2',
-                                format: 'MD5',
-                              },
-                            ])
-                          }
-                          className="text-[11px] text-[#EF3340] hover:underline"
-                        >
-                          + Adicionar cruzamento
-                        </button>
                       </div>
-                      <p className="text-[11px] text-[#A1A1AA]">
-                        Para campeonatos com mais de 2 grupos, defina explicitamente os cruzamentos no formato <code className="text-white">Grupo:Posição</code> (ex.: <code className="text-white">A:1 × B:2</code>) antes de clicar em gerar playoffs.
-                      </p>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                        {customBracket.map((pair, idx) => (
-                          <div
-                            key={idx}
-                            className="flex items-center gap-2 bg-[#15151A] border border-white/8 rounded p-2 text-xs"
-                          >
-                            <input
-                              type="text"
-                              value={pair.slot}
-                              onChange={(e) =>
-                                setCustomBracket((prev) =>
-                                  prev.map((p, i) => (i === idx ? { ...p, slot: e.target.value } : p))
-                                )
-                              }
-                              className="w-16 bg-[#0D0D10] border border-white/10 rounded px-2 py-1 font-mono-tabular text-white"
-                            />
-                            <input
-                              type="text"
-                              value={pair.teamAKey}
-                              onChange={(e) =>
-                                setCustomBracket((prev) =>
-                                  prev.map((p, i) =>
-                                    i === idx ? { ...p, teamAKey: e.target.value.toUpperCase() } : p
-                                  )
-                                )
-                              }
-                              placeholder="A:1"
-                              className="w-16 bg-[#0D0D10] border border-white/10 rounded px-2 py-1 font-mono-tabular text-white"
-                            />
-                            <span className="text-[#71717A]">×</span>
-                            <input
-                              type="text"
-                              value={pair.teamBKey}
-                              onChange={(e) =>
-                                setCustomBracket((prev) =>
-                                  prev.map((p, i) =>
-                                    i === idx ? { ...p, teamBKey: e.target.value.toUpperCase() } : p
-                                  )
-                                )
-                              }
-                              placeholder="B:2"
-                              className="w-16 bg-[#0D0D10] border border-white/10 rounded px-2 py-1 font-mono-tabular text-white"
-                            />
+
+                      <div className="bg-[#0D0D10] border border-white/10 rounded-md p-4 flex flex-col justify-between gap-3">
+                        <div className="space-y-1">
+                          <p className="text-[11px] uppercase tracking-wider text-[#A1A1AA] font-semibold">
+                            Próxima ação disponível
+                          </p>
+                          <p className="text-sm font-bold text-white">{nextHint.title}</p>
+                          <p className="text-xs text-[#A1A1AA] leading-relaxed">
+                            {nextHint.detail}
+                          </p>
+                        </div>
+
+                        {capabilities.canManageCompetitive && (
+                          <div className="flex flex-wrap gap-2">
+                            {(selectedTournament.currentStage === 'registration' ||
+                              !selectedTournament.currentStage) && (
+                              <button
+                                type="button"
+                                disabled={actionBusy}
+                                onClick={() => void handleGenerateGroups(selectedTournament.id)}
+                                className="inline-flex items-center gap-1.5 px-3.5 min-h-[40px] bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 rounded-md text-xs font-semibold text-white"
+                              >
+                                <span>{nextHint.actionLabel}</span>
+                                <ChevronRight className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                            {selectedTournament.currentStage === 'groups' && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={actionBusy}
+                                  onClick={() => void handleAdvanceStage(selectedTournament)}
+                                  className="inline-flex items-center gap-1.5 px-3.5 min-h-[40px] bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 rounded-md text-xs font-semibold text-white"
+                                >
+                                  <span>{nextHint.actionLabel}</span>
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={actionBusy}
+                                  onClick={() =>
+                                    void handleRecalculateStandings(selectedTournament.id)
+                                  }
+                                  className="inline-flex items-center gap-1.5 px-3 min-h-[40px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 rounded-md text-xs font-medium text-white"
+                                >
+                                  <RefreshCw className="w-3.5 h-3.5" />
+                                  Recalcular tabela
+                                </button>
+                              </>
+                            )}
+                            {(selectedTournament.currentStage === 'playoffs' ||
+                              selectedTournament.currentStage === 'final') && (
+                              <button
+                                type="button"
+                                disabled={actionBusy}
+                                onClick={() => void handleAdvanceStage(selectedTournament)}
+                                className="inline-flex items-center gap-1.5 px-3.5 min-h-[40px] bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 rounded-md text-xs font-semibold text-white"
+                              >
+                                {selectedTournament.currentStage === 'final' ? (
+                                  <Award className="w-3.5 h-3.5" />
+                                ) : null}
+                                <span>{nextHint.actionLabel}</span>
+                                {selectedTournament.currentStage !== 'final' ? (
+                                  <ChevronRight className="w-3.5 h-3.5" />
+                                ) : null}
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {selectedTournament.championTeamName && (
+                      <div className="bg-[#0D0D10] border border-[#DC172B]/50 rounded-md p-4 flex items-center gap-3">
+                        <Award className="w-6 h-6 text-[#EF3340]" />
+                        <div>
+                          <p className="text-[11px] uppercase tracking-wider text-[#A1A1AA]">
+                            Campeão Oficial do Torneio
+                          </p>
+                          <p className="text-lg font-bold text-white">
+                            {selectedTournament.championTeamName}
+                          </p>
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Definição Administrativa de Chaveamento (obrigatória quando >2 grupos) */}
+                    {capabilities.canManageCompetitive &&
+                      selectedTournament.currentStage === 'groups' &&
+                      (selectedTournament.groups?.length || 0) > 2 && (
+                        <div className="bg-[#0D0D10] border border-[#D97706]/40 rounded-md p-4 space-y-3">
+                          <div className="flex items-center justify-between gap-2">
+                            <p className="text-xs font-semibold text-white flex items-center gap-2">
+                              <AlertTriangle className="w-4 h-4 text-[#D97706]" />
+                              Chaveamento Administrativo Obrigatório (
+                              {selectedTournament.groups?.length} grupos)
+                            </p>
                             <button
                               type="button"
                               onClick={() =>
-                                setCustomBracket((prev) => prev.filter((_, i) => i !== idx))
+                                setCustomBracket((prev) => [
+                                  ...prev,
+                                  {
+                                    slot: `P${prev.length + 1}`,
+                                    label: `Confronto ${prev.length + 1}`,
+                                    teamAKey: 'A:1',
+                                    teamBKey: 'B:2',
+                                    format: 'MD5',
+                                  },
+                                ])
                               }
-                              className="ml-auto text-[#71717A] hover:text-white"
+                              className="text-[11px] text-[#EF3340] hover:underline"
                             >
-                              <X className="w-3.5 h-3.5" />
+                              + Adicionar cruzamento
                             </button>
                           </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                {/* Tabelas de Classificação dos Grupos */}
-                {Array.isArray(selectedTournament.groups) && selectedTournament.groups.length > 0 && (
-                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                    {selectedTournament.groups.map((grp) => {
-                      const hasUnresolved = (grp.unresolvedTieTeamIds?.length || 0) > 0;
-                      const currentOrder =
-                        manualTieOrderByGroup[grp.name] ||
-                        grp.standings.map((r) => r.teamId || r.team);
-
-                      return (
-                        <div
-                          key={grp.name}
-                          className="bg-[#0D0D10] border border-white/8 rounded-md p-4 space-y-3"
-                        >
-                          <div className="flex items-center justify-between border-b border-white/8 pb-2">
-                            <h4 className="text-sm font-bold text-white">Grupo {grp.name}</h4>
-                            <span className="text-[11px] font-mono-tabular text-[#A1A1AA]">
-                              {grp.teamIds.length} equipes · Top {selectedTournament.rules?.qualifiersPerGroup ?? 2}
-                            </span>
-                          </div>
-
-                          <div className="overflow-x-auto">
-                            <table className="w-full min-w-[340px] text-xs">
-                              <thead>
-                                <tr className="text-[#71717A] border-b border-white/8">
-                                  <th className="py-1.5 text-left">#</th>
-                                  <th className="py-1.5 text-left">Equipe</th>
-                                  <th className="py-1.5 text-right">J</th>
-                                  <th className="py-1.5 text-right">V</th>
-                                  <th className="py-1.5 text-right">D</th>
-                                  <th className="py-1.5 text-right">SG</th>
-                                  <th className="py-1.5 text-right">Pts</th>
-                                </tr>
-                              </thead>
-                              <tbody>
-                                {grp.standings.map((row) => (
-                                  <tr
-                                    key={row.teamId || row.team}
-                                    className="border-b border-white/5 last:border-none"
-                                  >
-                                    <td className="py-2 font-mono-tabular">
-                                      <span
-                                        className={
-                                          row.qualified
-                                            ? 'text-[#16A34A] font-bold'
-                                            : row.tieStatus === 'unresolved'
-                                              ? 'text-[#D97706] font-bold'
-                                              : 'text-[#A1A1AA]'
-                                        }
-                                      >
-                                        {row.position}º
-                                      </span>
-                                    </td>
-                                    <td className="py-2 font-medium text-white">
-                                      {row.team}
-                                      {row.tieNote && (
-                                        <span
-                                          className={`block text-[10px] ${
-                                            row.tieStatus === 'unresolved'
-                                              ? 'text-[#D97706]'
-                                              : 'text-[#71717A]'
-                                          }`}
-                                        >
-                                          {row.tieNote}
-                                        </span>
-                                      )}
-                                    </td>
-                                    <td className="py-2 text-right font-mono-tabular text-[#A1A1AA]">
-                                      {row.played ?? 0}
-                                    </td>
-                                    <td className="py-2 text-right font-mono-tabular text-white">
-                                      {row.wins}
-                                    </td>
-                                    <td className="py-2 text-right font-mono-tabular text-[#A1A1AA]">
-                                      {row.losses}
-                                    </td>
-                                    <td className="py-2 text-right font-mono-tabular text-[#A1A1AA]">
-                                      {(row.gameDiff ?? 0) > 0
-                                        ? `+${row.gameDiff}`
-                                        : (row.gameDiff ?? 0)}
-                                    </td>
-                                    <td className="py-2 text-right font-mono-tabular font-bold text-white">
-                                      {row.points}
-                                    </td>
-                                  </tr>
-                                ))}
-                              </tbody>
-                            </table>
-                          </div>
-
-                          {/* Resolução Administrativa para Empate Persistente */}
-                          {hasUnresolved && capabilities.canManageCompetitive && (
-                            <div className="pt-3 border-t border-[#D97706]/30 space-y-2">
-                              <p className="text-[11px] font-semibold text-[#D97706] flex items-center gap-1.5">
-                                <AlertTriangle className="w-3.5 h-3.5" />
-                                Empate persistente — ordene a decisão administrativa:
-                              </p>
-                              <div className="space-y-1">
-                                {currentOrder.map((tid, idx) => {
-                                  const label =
-                                    grp.standings.find((r) => r.teamId === tid)?.team || tid;
-                                  return (
-                                    <div
-                                      key={tid}
-                                      className="flex items-center justify-between bg-[#15151A] border border-white/8 rounded px-2.5 py-1.5 text-xs"
-                                    >
-                                      <span className="font-mono-tabular text-white">
-                                        {idx + 1}º · {label}
-                                      </span>
-                                      <div className="flex gap-1">
-                                        <button
-                                          type="button"
-                                          onClick={() => moveTieTeam(grp.name, currentOrder, idx, -1)}
-                                          className="px-2 py-0.5 bg-[#202027] rounded text-[10px] text-white"
-                                        >
-                                          Subir
-                                        </button>
-                                        <button
-                                          type="button"
-                                          onClick={() => moveTieTeam(grp.name, currentOrder, idx, 1)}
-                                          className="px-2 py-0.5 bg-[#202027] rounded text-[10px] text-white"
-                                        >
-                                          Descer
-                                        </button>
-                                      </div>
-                                    </div>
-                                  );
-                                })}
+                          <p className="text-[11px] text-[#A1A1AA]">
+                            Para campeonatos com mais de 2 grupos, defina explicitamente os cruzamentos no formato{' '}
+                            <code className="text-white">Grupo:Posição</code> (ex.:{' '}
+                            <code className="text-white">A:1 × B:2</code>) antes de gerar playoffs.
+                          </p>
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                            {customBracket.map((pair, idx) => (
+                              <div
+                                key={idx}
+                                className="flex items-center gap-2 bg-[#15151A] border border-white/8 rounded p-2 text-xs"
+                              >
+                                <input
+                                  type="text"
+                                  value={pair.slot}
+                                  onChange={(e) =>
+                                    setCustomBracket((prev) =>
+                                      prev.map((p, i) =>
+                                        i === idx ? { ...p, slot: e.target.value } : p
+                                      )
+                                    )
+                                  }
+                                  className="w-16 bg-[#0D0D10] border border-white/10 rounded px-2 py-1 font-mono-tabular text-white"
+                                />
+                                <input
+                                  type="text"
+                                  value={pair.teamAKey}
+                                  onChange={(e) =>
+                                    setCustomBracket((prev) =>
+                                      prev.map((p, i) =>
+                                        i === idx
+                                          ? { ...p, teamAKey: e.target.value.toUpperCase() }
+                                          : p
+                                      )
+                                    )
+                                  }
+                                  placeholder="A:1"
+                                  className="w-16 bg-[#0D0D10] border border-white/10 rounded px-2 py-1 font-mono-tabular text-white"
+                                />
+                                <span className="text-[#71717A]">×</span>
+                                <input
+                                  type="text"
+                                  value={pair.teamBKey}
+                                  onChange={(e) =>
+                                    setCustomBracket((prev) =>
+                                      prev.map((p, i) =>
+                                        i === idx
+                                          ? { ...p, teamBKey: e.target.value.toUpperCase() }
+                                          : p
+                                      )
+                                    )
+                                  }
+                                  placeholder="B:2"
+                                  className="w-16 bg-[#0D0D10] border border-white/10 rounded px-2 py-1 font-mono-tabular text-white"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCustomBracket((prev) => prev.filter((_, i) => i !== idx))
+                                  }
+                                  className="ml-auto text-[#71717A] hover:text-white"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
                               </div>
-                              <button
-                                type="button"
-                                disabled={actionBusy}
-                                onClick={() =>
-                                  void handleSaveManualTiebreak(
-                                    selectedTournament.id,
-                                    grp.name,
-                                    currentOrder
-                                  )
-                                }
-                                className="px-3 py-1.5 bg-[#DC172B] hover:bg-[#EF3340] rounded text-[11px] font-semibold text-white"
-                              >
-                                Aplicar ordem de desempate
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
-                {/* Confrontos do Campeonato */}
-                {selectedTournamentMatches.length > 0 && (
-                  <div className="space-y-3 pt-2 border-t border-white/8">
-                    <h4 className="text-sm font-bold text-white">
-                      Confrontos do Campeonato ({selectedTournamentMatches.length})
-                    </h4>
-                    <div className="space-y-2.5">
-                      {selectedTournamentMatches.map((m) => (
-                        <div
-                          key={m.id}
-                          className="bg-[#0D0D10] border border-white/8 rounded-md p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3"
-                        >
-                          <div className="space-y-0.5">
-                            <p className="text-[11px] text-[#A1A1AA] font-mono-tabular">
-                              {m.stage === 'groups'
-                                ? `Grupo ${m.groupName} · Rodada ${m.round ?? 1}`
-                                : m.stage === 'final'
-                                  ? 'GRANDE FINAL'
-                                  : `Playoffs · ${m.bracketSlot || 'Chave'}`}{' '}
-                              · {m.format} · {formatFirestoreDate(m.scheduledAt)} · {m.status}
-                              {m.locked ? ' · TRAVADA' : ''}
-                            </p>
-                            <p className="text-sm font-bold text-white font-mono-tabular">
-                              {m.teamAName || m.teamName} ({m.nxfScore ?? 0}) × ({m.opponentScore ?? 0}){' '}
-                              {m.teamBName || m.opponentName}
-                            </p>
+                            ))}
                           </div>
-
-                          {capabilities.canManageCompetitive && !m.locked && m.status !== 'completed' ? (
-                            <div className="flex flex-wrap items-center gap-2">
-                              <button
-                                type="button"
-                                disabled={actionBusy}
-                                onClick={() => void handleRecordGame(m, 'teamA')}
-                                className="px-2.5 py-1.5 bg-[#202027] hover:bg-[#2B2B35] rounded text-xs font-mono-tabular text-white"
-                              >
-                                +1 {m.teamAName || m.teamName}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={actionBusy}
-                                onClick={() => void handleRecordGame(m, 'teamB')}
-                                className="px-2.5 py-1.5 bg-[#202027] hover:bg-[#2B2B35] rounded text-xs font-mono-tabular text-white"
-                              >
-                                +1 {m.teamBName || m.opponentName}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={actionBusy}
-                                onClick={() => void handleFinalizeMatch(m)}
-                                className="px-3 py-1.5 bg-[#DC172B] hover:bg-[#EF3340] rounded text-xs font-semibold text-white"
-                              >
-                                Encerrar
-                              </button>
-                            </div>
-                          ) : (
-                            <span className="text-[11px] text-[#71717A] inline-flex items-center gap-1">
-                              {m.locked && <Lock className="w-3 h-3" />}
-                              {m.locked ? 'Fase encerrada' : m.status === 'completed' ? 'Concluído' : ''}
-                            </span>
-                          )}
                         </div>
-                      ))}
-                    </div>
+                      )}
+
+                    {/* Tabelas de Classificação dos Grupos */}
+                    {Array.isArray(selectedTournament.groups) &&
+                      selectedTournament.groups.length > 0 && (
+                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                          {selectedTournament.groups.map((grp) => {
+                            const hasUnresolved = (grp.unresolvedTieTeamIds?.length || 0) > 0;
+                            const currentOrder =
+                              manualTieOrderByGroup[grp.name] ||
+                              grp.standings.map((r) => r.teamId || r.team);
+
+                            return (
+                              <div
+                                key={grp.name}
+                                className="bg-[#0D0D10] border border-white/8 rounded-md p-4 space-y-3"
+                              >
+                                <div className="flex items-center justify-between border-b border-white/8 pb-2">
+                                  <h4 className="text-sm font-bold text-white">
+                                    Grupo {grp.name}
+                                  </h4>
+                                  <span className="text-[11px] font-mono-tabular text-[#A1A1AA]">
+                                    {grp.teamIds.length} equipes · Top{' '}
+                                    {selectedTournament.rules?.qualifiersPerGroup ?? 2}
+                                  </span>
+                                </div>
+
+                                <div className="overflow-x-auto">
+                                  <table className="w-full min-w-[340px] text-xs">
+                                    <thead>
+                                      <tr className="text-[#71717A] border-b border-white/8">
+                                        <th className="py-1.5 text-left">#</th>
+                                        <th className="py-1.5 text-left">Equipe</th>
+                                        <th className="py-1.5 text-right">J</th>
+                                        <th className="py-1.5 text-right">V</th>
+                                        <th className="py-1.5 text-right">D</th>
+                                        <th className="py-1.5 text-right">SG</th>
+                                        <th className="py-1.5 text-right">Pts</th>
+                                      </tr>
+                                    </thead>
+                                    <tbody>
+                                      {grp.standings.map((row) => (
+                                        <tr
+                                          key={row.teamId || row.team}
+                                          className="border-b border-white/5 last:border-none"
+                                        >
+                                          <td className="py-2 font-mono-tabular">
+                                            <span
+                                              className={
+                                                row.qualified
+                                                  ? 'text-[#16A34A] font-bold'
+                                                  : row.tieStatus === 'unresolved'
+                                                    ? 'text-[#D97706] font-bold'
+                                                    : 'text-[#A1A1AA]'
+                                              }
+                                            >
+                                              {row.position}º
+                                            </span>
+                                          </td>
+                                          <td className="py-2 font-medium text-white">
+                                            {row.team}
+                                            {row.tieNote && (
+                                              <span
+                                                className={`block text-[10px] ${
+                                                  row.tieStatus === 'unresolved'
+                                                    ? 'text-[#D97706]'
+                                                    : 'text-[#71717A]'
+                                                }`}
+                                              >
+                                                {row.tieNote}
+                                              </span>
+                                            )}
+                                          </td>
+                                          <td className="py-2 text-right font-mono-tabular text-[#A1A1AA]">
+                                            {row.played ?? 0}
+                                          </td>
+                                          <td className="py-2 text-right font-mono-tabular text-white">
+                                            {row.wins}
+                                          </td>
+                                          <td className="py-2 text-right font-mono-tabular text-[#A1A1AA]">
+                                            {row.losses}
+                                          </td>
+                                          <td className="py-2 text-right font-mono-tabular text-[#A1A1AA]">
+                                            {(row.gameDiff ?? 0) > 0
+                                              ? `+${row.gameDiff}`
+                                              : (row.gameDiff ?? 0)}
+                                          </td>
+                                          <td className="py-2 text-right font-mono-tabular font-bold text-white">
+                                            {row.points}
+                                          </td>
+                                        </tr>
+                                      ))}
+                                    </tbody>
+                                  </table>
+                                </div>
+
+                                {hasUnresolved && capabilities.canManageCompetitive && (
+                                  <div className="pt-3 border-t border-[#D97706]/30 space-y-2">
+                                    <p className="text-[11px] font-semibold text-[#D97706] flex items-center gap-1.5">
+                                      <AlertTriangle className="w-3.5 h-3.5" />
+                                      Empate persistente — ordene a decisão administrativa:
+                                    </p>
+                                    <div className="space-y-1">
+                                      {currentOrder.map((tid, idx) => {
+                                        const label =
+                                          grp.standings.find((r) => r.teamId === tid)?.team || tid;
+                                        return (
+                                          <div
+                                            key={tid}
+                                            className="flex items-center justify-between bg-[#15151A] border border-white/8 rounded px-2.5 py-1.5 text-xs"
+                                          >
+                                            <span className="font-mono-tabular text-white">
+                                              {idx + 1}º · {label}
+                                            </span>
+                                            <div className="flex gap-1">
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  moveTieTeam(grp.name, currentOrder, idx, -1)
+                                                }
+                                                className="px-2 py-0.5 bg-[#202027] rounded text-[10px] text-white"
+                                              >
+                                                Subir
+                                              </button>
+                                              <button
+                                                type="button"
+                                                onClick={() =>
+                                                  moveTieTeam(grp.name, currentOrder, idx, 1)
+                                                }
+                                                className="px-2 py-0.5 bg-[#202027] rounded text-[10px] text-white"
+                                              >
+                                                Descer
+                                              </button>
+                                            </div>
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                    <button
+                                      type="button"
+                                      disabled={actionBusy}
+                                      onClick={() =>
+                                        void handleSaveManualTiebreak(
+                                          selectedTournament.id,
+                                          grp.name,
+                                          currentOrder
+                                        )
+                                      }
+                                      className="px-3 py-1.5 bg-[#DC172B] hover:bg-[#EF3340] rounded text-[11px] font-semibold text-white"
+                                    >
+                                      Aplicar ordem de desempate
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+
+                    {/* Resumo dos Confrontos do Campeonato Selecionado */}
+                    {selectedTournamentMatches.length > 0 && (
+                      <div className="pt-3 border-t border-white/8 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                        <p className="text-xs text-[#A1A1AA]">
+                          Este campeonato possui{' '}
+                          <strong className="text-white font-mono-tabular">
+                            {selectedTournamentMatches.length}
+                          </strong>{' '}
+                          confronto(s) gerado(s). Registre placares ou confira estados na aba Partidas.
+                        </p>
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('matches')}
+                          className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3.5 min-h-[38px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 rounded-md text-xs font-semibold text-white"
+                        >
+                          Gerenciar partidas deste campeonato
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
+                );
+              })()
             )}
           </section>
 
-          {/* Formulários de Criação (Novo Campeonato NXF & Partida Avulsa) */}
+          {/* Criação Estruturada de Novo Campeonato (4 Etapas) */}
           {capabilities.canManageCompetitive && (
-            <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
-              <form
-                onSubmit={handleCreateTournament}
-                className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-4"
-              >
-                <h2 className="text-base font-bold text-white flex items-center gap-2 border-b border-white/8 pb-3">
-                  <Trophy className="w-4 h-4 text-[#EF3340]" /> Criar Campeonato (Padrão NXF)
+            <form
+              onSubmit={handleCreateTournament}
+              className="bg-[#15151A] border border-white/8 rounded-lg p-5 sm:p-6 space-y-5"
+            >
+              <div className="border-b border-white/8 pb-4 space-y-3">
+                <h2 className="font-display text-2xl font-bold text-white flex items-center gap-2">
+                  <Trophy className="w-5 h-5 text-[#EF3340]" />
+                  Criar Novo Campeonato (Padrão NXF)
                 </h2>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <input
-                    type="text"
-                    required
-                    minLength={3}
-                    value={tName}
-                    onChange={(e) => setTName(e.target.value)}
-                    placeholder="Nome do campeonato"
-                    className="sm:col-span-2 bg-[#0D0D10] border border-white/12 rounded px-3 py-2 text-sm text-white"
-                  />
-                  <textarea
-                    rows={2}
-                    value={tDesc}
-                    onChange={(e) => setTDesc(e.target.value)}
-                    placeholder="Descrição, regulamento resumido e premiação..."
-                    className="sm:col-span-2 bg-[#0D0D10] border border-white/12 rounded px-3 py-2 text-xs text-white"
-                  />
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-[#A1A1AA]">Nº de Grupos</label>
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+                  {CREATE_STEPS.map((step) => {
+                    const active = createStep === step.id;
+                    const done = createStep > step.id;
+                    return (
+                      <button
+                        key={step.id}
+                        type="button"
+                        onClick={() => setCreateStep(step.id)}
+                        className={`text-left p-3 rounded-md border transition-colors ${
+                          active
+                            ? 'bg-[#202027] border-[#DC172B] text-white'
+                            : done
+                              ? 'bg-[#0D0D10] border-white/12 text-white'
+                              : 'bg-[#0D0D10] border-white/6 text-[#A1A1AA] hover:text-white'
+                        }`}
+                      >
+                        <p className="text-[11px] font-mono-tabular text-[#EF3340]">
+                          Etapa {step.id} de 4
+                        </p>
+                        <p className="text-xs font-semibold text-white mt-0.5">{step.title}</p>
+                        <p className="text-[11px] text-[#71717A] mt-0.5 line-clamp-1">
+                          {step.subtitle}
+                        </p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Etapa 1: Formato e regras */}
+              {createStep === 1 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="sm:col-span-2 space-y-1.5">
+                    <label className="text-xs font-medium text-[#A1A1AA]">
+                      Nome do campeonato *
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      minLength={3}
+                      value={tName}
+                      onChange={(e) => setTName(e.target.value)}
+                      placeholder="Ex.: Copa NXF Brawl — Split 1"
+                      className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm text-white focus:border-[#DC172B] focus:outline-none"
+                    />
+                  </div>
+                  <div className="sm:col-span-2 space-y-1.5">
+                    <label className="text-xs font-medium text-[#A1A1AA]">
+                      Descrição e regulamento resumido
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={tDesc}
+                      onChange={(e) => setTDesc(e.target.value)}
+                      placeholder="Premiação, formato de transmissão e observações..."
+                      className="w-full bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-xs text-white focus:border-[#DC172B] focus:outline-none"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-[#A1A1AA]">Nº de Grupos</label>
                     <input
                       type="number"
                       min={1}
                       max={8}
                       value={tGroupCount}
                       onChange={(e) => setTGroupCount(Number(e.target.value))}
-                      className="w-full bg-[#0D0D10] border border-white/12 rounded px-3 py-1.5 text-xs font-mono-tabular text-white"
+                      className="w-full min-h-[40px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-1.5 text-xs font-mono-tabular text-white"
                     />
                   </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-[#A1A1AA]">Equipes por Grupo</label>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-[#A1A1AA]">Equipes por Grupo</label>
                     <input
                       type="number"
                       min={2}
                       max={16}
                       value={tTeamsPerGroup}
                       onChange={(e) => setTTeamsPerGroup(Number(e.target.value))}
-                      className="w-full bg-[#0D0D10] border border-white/12 rounded px-3 py-1.5 text-xs font-mono-tabular text-white"
+                      className="w-full min-h-[40px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-1.5 text-xs font-mono-tabular text-white"
                     />
                   </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-[#A1A1AA]">Formato Grupos</label>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-[#A1A1AA]">Formato dos Grupos</label>
                     <select
                       value={tGroupFormat}
                       onChange={(e) => setTGroupFormat(e.target.value as MatchFormat)}
-                      className="w-full bg-[#0D0D10] border border-white/12 rounded px-2.5 py-1.5 text-xs text-white"
+                      className="w-full min-h-[40px] bg-[#0D0D10] border border-white/12 rounded-md px-2.5 py-1.5 text-xs text-white"
                     >
                       <option value="MD3">MD3 (Padrão NXF)</option>
                       <option value="MD5">MD5</option>
                     </select>
                   </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-[#A1A1AA]">Playoffs / Final</label>
-                    <div className="grid grid-cols-2 gap-1.5">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-[#A1A1AA]">
+                      Formato Playoffs e Grande Final
+                    </label>
+                    <div className="grid grid-cols-2 gap-2">
                       <select
                         value={tPlayoffFormat}
                         onChange={(e) => setTPlayoffFormat(e.target.value as MatchFormat)}
-                        className="bg-[#0D0D10] border border-white/12 rounded px-2 py-1.5 text-xs text-white"
+                        className="min-h-[40px] bg-[#0D0D10] border border-white/12 rounded-md px-2 py-1.5 text-xs text-white"
                       >
                         <option value="MD5">Playoffs MD5</option>
                         <option value="MD3">Playoffs MD3</option>
@@ -1173,448 +1418,447 @@ export function CompetitiveAdminPage() {
                       <select
                         value={tFinalFormat}
                         onChange={(e) => setTFinalFormat(e.target.value as MatchFormat)}
-                        className="bg-[#0D0D10] border border-white/12 rounded px-2 py-1.5 text-xs text-white"
+                        className="min-h-[40px] bg-[#0D0D10] border border-white/12 rounded-md px-2 py-1.5 text-xs text-white"
                       >
                         <option value="MD5">Final MD5</option>
                         <option value="MD7">Final MD7</option>
                       </select>
                     </div>
                   </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-[#A1A1AA]">Desempate Extra (após Pts/CD/Vit)</label>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-[#A1A1AA]">
+                      Desempate adicional (após Pts / CD / Vitórias)
+                    </label>
                     <select
                       value={tTiebreaker}
                       onChange={(e) => setTTiebreaker(e.target.value as AdditionalTiebreakerPolicy)}
-                      className="w-full bg-[#0D0D10] border border-white/12 rounded px-2.5 py-1.5 text-xs text-white"
+                      className="w-full min-h-[40px] bg-[#0D0D10] border border-white/12 rounded-md px-2.5 py-1.5 text-xs text-white"
                     >
                       <option value="none">Exigir decisão administrativa</option>
-                      <option value="game_diff">Saldo de partidas (MD3)</option>
+                      <option value="game_diff">Saldo de partidas</option>
                       <option value="games_won">Partidas vencidas</option>
                     </select>
                   </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-[#A1A1AA]">Registro de Resultados</label>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-[#A1A1AA]">
+                      Modo de registro de resultados
+                    </label>
                     <select
                       value={tResultMode}
                       onChange={(e) =>
                         setTResultMode(e.target.value as 'hybrid_tracker' | 'manual_only')
                       }
-                      className="w-full bg-[#0D0D10] border border-white/12 rounded px-2.5 py-1.5 text-xs text-white"
+                      className="w-full min-h-[40px] bg-[#0D0D10] border border-white/12 rounded-md px-2.5 py-1.5 text-xs text-white"
                     >
                       <option value="hybrid_tracker">Híbrido (Match Tracker + Admin)</option>
                       <option value="manual_only">Manual Administrativo</option>
                     </select>
                   </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-[#A1A1AA]">Início</label>
+                </div>
+              )}
+
+              {/* Etapa 2: Participantes */}
+              {createStep === 2 && (
+                <div className="space-y-4">
+                  <div className="space-y-2">
+                    <p className="text-xs font-semibold text-white">
+                      Equipes oficiais NXF ({selectedParticipantIds.length} selecionada(s))
+                    </p>
+                    {teams.length > 0 ? (
+                      <div className="flex flex-wrap gap-2">
+                        {teams.map((team) => {
+                          const checked = selectedParticipantIds.includes(team.id);
+                          return (
+                            <button
+                              key={team.id}
+                              type="button"
+                              onClick={() => toggleParticipantTeam(team.id)}
+                              className={`px-3 min-h-[38px] rounded-md border text-xs transition-colors ${
+                                checked
+                                  ? 'bg-[#DC172B] border-[#DC172B] text-white font-semibold'
+                                  : 'bg-[#0D0D10] border-white/10 text-[#A1A1AA] hover:text-white'
+                              }`}
+                            >
+                              {team.name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="text-xs text-[#71717A]">
+                        Nenhuma equipe NXF cadastrada ainda. Você pode incluir equipes convidadas abaixo.
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="space-y-2 pt-3 border-t border-white/8">
+                    <p className="text-xs font-semibold text-white">
+                      Adicionar equipe convidada (opcional)
+                    </p>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                      <input
+                        type="text"
+                        value={guestTeamName}
+                        onChange={(e) => setGuestTeamName(e.target.value)}
+                        placeholder="Nome da equipe convidada"
+                        className="min-h-[40px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-1.5 text-xs text-white"
+                      />
+                      <input
+                        type="text"
+                        value={guestTeamTags}
+                        onChange={(e) => setGuestTeamTags(e.target.value)}
+                        placeholder="Tags Brawl (#AAA, #BBB)"
+                        className="min-h-[40px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-1.5 text-xs font-mono-tabular text-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleAddGuestParticipant}
+                        className="min-h-[40px] px-3 bg-[#202027] hover:bg-[#2B2B35] border border-white/10 rounded-md text-xs font-semibold text-white"
+                      >
+                        + Incluir convidada
+                      </button>
+                    </div>
+
+                    {guestParticipants.length > 0 && (
+                      <div className="flex flex-wrap gap-2 pt-2">
+                        {guestParticipants.map((gp) => (
+                          <span
+                            key={gp.teamId}
+                            className="inline-flex items-center gap-2 px-2.5 py-1.5 bg-[#0D0D10] border border-white/10 rounded-md text-xs text-white"
+                          >
+                            {gp.teamName}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setGuestParticipants((prev) =>
+                                  prev.filter((x) => x.teamId !== gp.teamId)
+                                )
+                              }
+                              className="text-[#71717A] hover:text-white"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Etapa 3: Calendário */}
+              {createStep === 3 && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-[#A1A1AA] flex items-center gap-1.5">
+                      <CalendarClock className="w-3.5 h-3.5 text-[#EF3340]" /> Data e hora de início
+                    </label>
                     <input
                       type="datetime-local"
                       value={tStartDate}
                       onChange={(e) => setTStartDate(e.target.value)}
-                      className="w-full bg-[#0D0D10] border border-white/12 rounded px-2.5 py-1.5 text-xs text-white"
+                      className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-xs text-white"
                     />
                   </div>
-                  <div className="space-y-1">
-                    <label className="text-[11px] text-[#A1A1AA]">Previsão de término</label>
+                  <div className="space-y-1.5">
+                    <label className="text-xs font-medium text-[#A1A1AA] flex items-center gap-1.5">
+                      <CalendarClock className="w-3.5 h-3.5 text-[#EF3340]" /> Previsão de encerramento
+                    </label>
                     <input
                       type="datetime-local"
                       value={tEndDate}
                       onChange={(e) => setTEndDate(e.target.value)}
-                      className="w-full bg-[#0D0D10] border border-white/12 rounded px-2.5 py-1.5 text-xs text-white"
+                      className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-xs text-white"
                     />
                   </div>
                 </div>
+              )}
 
-                {/* Equipes Participantes (NXF + Convidados com Tags Brawl Stars) */}
-                <div className="space-y-2 pt-2 border-t border-white/8">
-                  <p className="text-xs font-semibold text-white">
-                    Equipes Participantes ({selectedParticipantIds.length + guestParticipants.length})
+              {/* Etapa 4: Revisão */}
+              {createStep === 4 && (
+                <div className="bg-[#0D0D10] border border-white/8 rounded-md p-4 space-y-3 text-xs">
+                  <p className="text-sm font-bold text-white">
+                    {tName.trim() || 'Nome ainda não informado'}
                   </p>
-                  {teams.length > 0 && (
-                    <div className="flex flex-wrap gap-2">
-                      {teams.map((team) => {
-                        const checked = selectedParticipantIds.includes(team.id);
-                        return (
-                          <button
-                            key={team.id}
-                            type="button"
-                            onClick={() => toggleParticipantTeam(team.id)}
-                            className={`px-2.5 py-1 rounded border text-xs transition-colors ${
-                              checked
-                                ? 'bg-[#DC172B] border-[#DC172B] text-white font-semibold'
-                                : 'bg-[#0D0D10] border-white/10 text-[#A1A1AA] hover:text-white'
-                            }`}
-                          >
-                            {team.name}
-                          </button>
-                        );
-                      })}
+                  {tDesc.trim() && <p className="text-[#A1A1AA]">{tDesc}</p>}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-2 border-t border-white/8">
+                    <div>
+                      <p className="text-[11px] text-[#71717A]">Estrutura</p>
+                      <p className="text-white font-mono-tabular">
+                        {tGroupCount} grupo(s) × {tTeamsPerGroup} equipes
+                      </p>
                     </div>
-                  )}
+                    <div>
+                      <p className="text-[11px] text-[#71717A]">Séries</p>
+                      <p className="text-white font-mono-tabular">
+                        Grupos {tGroupFormat} · Playoffs {tPlayoffFormat} · Final {tFinalFormat}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[11px] text-[#71717A]">Participantes</p>
+                      <p className="text-white font-mono-tabular">
+                        {totalSelectedParticipants} equipe(s) ({selectedParticipantIds.length} NXF ·{' '}
+                        {guestParticipants.length} convidada(s))
+                      </p>
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-white/8">
+                    <div>
+                      <p className="text-[11px] text-[#71717A]">Desempate & Resultados</p>
+                      <p className="text-white">
+                        {tTiebreaker === 'none'
+                          ? 'Decisão administrativa'
+                          : tTiebreaker === 'game_diff'
+                            ? 'Saldo de partidas'
+                            : 'Partidas vencidas'}{' '}
+                        · {tResultMode === 'hybrid_tracker' ? 'Híbrido (Tracker + Admin)' : 'Manual'}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[11px] text-[#71717A]">Calendário</p>
+                      <p className="text-white font-mono-tabular">
+                        {tStartDate ? new Date(tStartDate).toLocaleString('pt-BR') : 'Sem início definido'} →{' '}
+                        {tEndDate ? new Date(tEndDate).toLocaleString('pt-BR') : 'Sem término definido'}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
 
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
-                    <input
-                      type="text"
-                      value={guestTeamName}
-                      onChange={(e) => setGuestTeamName(e.target.value)}
-                      placeholder="Equipe convidada"
-                      className="bg-[#0D0D10] border border-white/12 rounded px-2.5 py-1.5 text-xs text-white"
-                    />
-                    <input
-                      type="text"
-                      value={guestTeamTags}
-                      onChange={(e) => setGuestTeamTags(e.target.value)}
-                      placeholder="Tags Brawl (#AAA, #BBB)"
-                      className="bg-[#0D0D10] border border-white/12 rounded px-2.5 py-1.5 text-xs font-mono-tabular text-white"
-                    />
+              {/* Controles de navegação entre etapas */}
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-white/8">
+                <button
+                  type="button"
+                  disabled={createStep === 1}
+                  onClick={() => setCreateStep((s) => Math.max(1, s - 1) as CreateStep)}
+                  className="inline-flex items-center gap-1.5 px-3.5 min-h-[40px] bg-[#202027] hover:bg-[#2B2B35] disabled:opacity-40 border border-white/10 rounded-md text-xs font-semibold text-white"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                  Voltar etapa
+                </button>
+
+                <div className="flex items-center gap-2">
+                  {createStep < 4 ? (
                     <button
                       type="button"
-                      onClick={handleAddGuestParticipant}
-                      className="px-3 py-1.5 bg-[#202027] hover:bg-[#2B2B35] border border-white/10 rounded text-xs text-white"
+                      onClick={() => setCreateStep((s) => Math.min(4, s + 1) as CreateStep)}
+                      className="inline-flex items-center gap-1.5 px-4 min-h-[40px] bg-[#DC172B] hover:bg-[#EF3340] rounded-md text-xs font-semibold text-white"
                     >
-                      + Incluir convidada
+                      Próxima etapa
+                      <ChevronRight className="w-3.5 h-3.5" />
                     </button>
-                  </div>
-
-                  {guestParticipants.length > 0 && (
-                    <div className="flex flex-wrap gap-1.5 pt-1">
-                      {guestParticipants.map((gp) => (
-                        <span
-                          key={gp.teamId}
-                          className="inline-flex items-center gap-1.5 px-2 py-1 bg-[#0D0D10] border border-white/10 rounded text-[11px] text-white"
-                        >
-                          {gp.teamName}
-                          <button
-                            type="button"
-                            onClick={() =>
-                              setGuestParticipants((prev) =>
-                                prev.filter((x) => x.teamId !== gp.teamId)
-                              )
-                            }
-                            className="text-[#71717A] hover:text-white"
-                          >
-                            <X className="w-3 h-3" />
-                          </button>
-                        </span>
-                      ))}
-                    </div>
+                  ) : (
+                    <button
+                      type="submit"
+                      disabled={actionBusy}
+                      className="inline-flex items-center gap-1.5 px-5 min-h-[42px] bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 text-xs font-semibold text-white rounded-md"
+                    >
+                      <Check className="w-4 h-4" />
+                      {actionBusy ? 'Criando campeonato...' : 'Confirmar e criar campeonato'}
+                    </button>
                   )}
                 </div>
-
-                <button
-                  type="submit"
-                  disabled={actionBusy}
-                  className="px-4 py-2 bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 text-xs font-semibold text-white rounded"
-                >
-                  {actionBusy ? 'Salvando...' : 'Criar campeonato'}
-                </button>
-              </form>
-
-              {/* Partida Avulsa Preservada */}
-              <div className="space-y-4">
-                <form
-                  onSubmit={handleCreateStandaloneMatch}
-                  className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-4"
-                >
-                  <h2 className="text-base font-bold text-white flex items-center gap-2 border-b border-white/8 pb-3">
-                    <Plus className="w-4 h-4 text-[#EF3340]" /> Agendar Confronto Avulso
-                  </h2>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <select
-                      value={mTeamId}
-                      onChange={(e) => setMTeamId(e.target.value)}
-                      className="bg-[#0D0D10] border border-white/12 rounded px-3 py-2 text-xs text-white"
-                    >
-                      {teams.map((t) => (
-                        <option key={t.id} value={t.id}>
-                          {t.name}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
-                      required
-                      value={mOpponent}
-                      onChange={(e) => setMOpponent(e.target.value)}
-                      placeholder="Equipe adversária"
-                      className="bg-[#0D0D10] border border-white/12 rounded px-3 py-2 text-sm text-white"
-                    />
-                    <input
-                      type="text"
-                      value={mTournamentName}
-                      onChange={(e) => setMTournamentName(e.target.value)}
-                      placeholder="Liga / Evento externo"
-                      className="bg-[#0D0D10] border border-white/12 rounded px-3 py-2 text-sm text-white"
-                    />
-                    <div className="grid grid-cols-2 gap-2">
-                      <select
-                        value={mFormat}
-                        onChange={(e) => setMFormat(e.target.value as MatchFormat)}
-                        className="bg-[#0D0D10] border border-white/12 rounded px-2 py-2 text-xs text-white"
-                      >
-                        <option value="MD3">MD3</option>
-                        <option value="MD5">MD5</option>
-                        <option value="MD7">MD7</option>
-                      </select>
-                      <input
-                        type="datetime-local"
-                        required
-                        value={mDate}
-                        onChange={(e) => setMDate(e.target.value)}
-                        className="bg-[#0D0D10] border border-white/12 rounded px-2 py-2 text-xs text-white"
-                      />
-                    </div>
-                  </div>
-                  <button
-                    type="submit"
-                    disabled={teams.length === 0}
-                    className="px-4 py-2 bg-[#202027] hover:bg-[#2B2B35] border border-white/10 disabled:opacity-40 text-xs font-semibold text-white rounded"
-                  >
-                    Agendar partida avulsa
-                  </button>
-                </form>
-
-                {standaloneMatches.length > 0 && (
-                  <div className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-3">
-                    <h3 className="text-sm font-bold text-white">
-                      Confrontos Avulsos ({standaloneMatches.length})
-                    </h3>
-                    <div className="space-y-2 max-h-72 overflow-y-auto">
-                      {standaloneMatches.map((m) => (
-                        <div
-                          key={m.id}
-                          className="bg-[#0D0D10] border border-white/8 rounded p-3 flex items-center justify-between gap-2 text-xs"
-                        >
-                          <div>
-                            <p className="text-[#71717A]">
-                              {m.tournamentName || 'Série'} · {m.format} ·{' '}
-                              {formatFirestoreDate(m.scheduledAt)}
-                            </p>
-                            <p className="font-bold text-white font-mono-tabular">
-                              {m.teamName} ({m.nxfScore ?? 0}) × ({m.opponentScore ?? 0}){' '}
-                              {m.opponentName}
-                            </p>
-                          </div>
-                          {m.status !== 'completed' && !m.locked && (
-                            <div className="flex gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => void handleRecordGame(m, 'teamA')}
-                                className="px-2 py-1 bg-[#202027] rounded font-mono-tabular text-white"
-                              >
-                                +1 A
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleRecordGame(m, 'teamB')}
-                                className="px-2 py-1 bg-[#202027] rounded font-mono-tabular text-white"
-                              >
-                                +1 B
-                              </button>
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
               </div>
-            </div>
+            </form>
           )}
         </div>
       )}
 
       {/* ===================================================================== */}
-      {/* ABA 2: NXF MATCH TRACKER (MONITORAMENTO & FILA DE CONFIRMAÇÃO)       */}
+      {/* ABA 2: PARTIDAS (AGENDAMENTO + REGISTRO DE PLACARES + ESTADOS)       */}
       {/* ===================================================================== */}
-      {activeTab === 'tracker' && (
+      {activeTab === 'matches' && (
         <div className="space-y-6">
-          <div className="bg-[#15151A] border border-white/8 rounded-lg p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-            <div className="space-y-1">
-              <h2 className="text-base font-bold text-white">NXF Match Tracker (Battlelog Oficial)</h2>
-              <p className="text-xs text-[#A1A1AA]">
-                Monitora battlelogs de jogadores vinculados a torneios ativos. Registra automaticamente somente correspondências inequívocas e envia batalhas ambíguas para revisão administrativa.
-              </p>
-            </div>
-            {capabilities.canManageCompetitive && (
-              <button
-                type="button"
-                disabled={trackerBusy}
-                onClick={() => void handleRunTracker()}
-                className="inline-flex items-center gap-1.5 px-4 py-2 bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 rounded text-xs font-semibold text-white shrink-0"
-              >
-                <RefreshCw className={`w-3.5 h-3.5 ${trackerBusy ? 'animate-spin' : ''}`} />
-                Executar verificação agora
-              </button>
-            )}
-          </div>
+          {capabilities.canManageCompetitive && (
+            <form
+              onSubmit={handleCreateStandaloneMatch}
+              className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-4"
+            >
+              <div className="border-b border-white/8 pb-3">
+                <h2 className="text-base font-bold text-white flex items-center gap-2">
+                  <Plus className="w-4 h-4 text-[#EF3340]" /> Agendar Confronto Avulso
+                </h2>
+                <p className="text-xs text-[#A1A1AA]">
+                  Cadastre amistosos, treinos oficiais ou partidas em ligas externas fora dos campeonatos internos.
+                </p>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                <select
+                  value={mTeamId}
+                  onChange={(e) => setMTeamId(e.target.value)}
+                  className="min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-xs text-white"
+                >
+                  {teams.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  required
+                  value={mOpponent}
+                  onChange={(e) => setMOpponent(e.target.value)}
+                  placeholder="Equipe adversária"
+                  className="min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm text-white"
+                />
+                <input
+                  type="text"
+                  value={mTournamentName}
+                  onChange={(e) => setMTournamentName(e.target.value)}
+                  placeholder="Liga / Evento externo"
+                  className="min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm text-white"
+                />
+                <select
+                  value={mFormat}
+                  onChange={(e) => setMFormat(e.target.value as MatchFormat)}
+                  className="min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-2.5 py-2 text-xs text-white"
+                >
+                  <option value="MD3">MD3</option>
+                  <option value="MD5">MD5</option>
+                  <option value="MD7">MD7</option>
+                </select>
+                <input
+                  type="datetime-local"
+                  required
+                  value={mDate}
+                  onChange={(e) => setMDate(e.target.value)}
+                  className="min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-2.5 py-2 text-xs text-white"
+                />
+              </div>
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={teams.length === 0}
+                  className="px-4 min-h-[40px] bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-40 text-xs font-semibold text-white rounded-md"
+                >
+                  Agendar partida avulsa
+                </button>
+              </div>
+            </form>
+          )}
 
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-            <div className="bg-[#15151A] border border-white/8 rounded-lg p-4">
-              <p className="text-[11px] text-[#A1A1AA]">Status do último ciclo</p>
-              <p className="text-sm font-bold font-mono-tabular text-white mt-1">
-                {trackerStatus?.lastStatus || 'Aguardando'}
-              </p>
-            </div>
-            <div className="bg-[#15151A] border border-white/8 rounded-lg p-4">
-              <p className="text-[11px] text-[#A1A1AA]">Jogadores verificados</p>
-              <p className="text-xl font-bold font-mono-tabular text-white mt-1">
-                {trackerStatus?.lastPolledPlayers ?? 0}
-              </p>
-            </div>
-            <div className="bg-[#15151A] border border-white/8 rounded-lg p-4">
-              <p className="text-[11px] text-[#A1A1AA]">Jogos auto-registrados</p>
-              <p className="text-xl font-bold font-mono-tabular text-[#16A34A] mt-1">
-                {trackerStatus?.lastAutoRegisteredGames ?? 0}
-              </p>
-            </div>
-            <div className="bg-[#15151A] border border-white/8 rounded-lg p-4">
-              <p className="text-[11px] text-[#A1A1AA]">Pendentes de confirmação</p>
-              <p className="text-xl font-bold font-mono-tabular text-[#D97706] mt-1">
-                {trackerStatus?.pendingCandidates?.length ?? 0}
-              </p>
-            </div>
-          </div>
-
-          {/* Fila de Confirmação Administrativa */}
-          <section className="space-y-3">
-            <h3 className="font-display text-xl font-bold text-white">
-              Fila de Confirmação Administrativa ({trackerStatus?.pendingCandidates?.length ?? 0})
-            </h3>
-            {!trackerStatus || trackerStatus.pendingCandidates.length === 0 ? (
-              <EmptyState
-                title="Nenhuma batalha ambígua pendente"
-                description="Quando o NXF Match Tracker detectar uma batalha parcialmente correspondente ou com empate/conflito, ela aparecerá aqui para validação segura."
-              />
-            ) : (
-              <div className="space-y-3">
-                {trackerStatus.pendingCandidates.map((cand) => (
-                  <div
-                    key={cand.id}
-                    className="bg-[#15151A] border border-[#D97706]/40 rounded-lg p-4 space-y-3"
+          {/* Lista Unificada de Partidas com Diferenciação Explícita de Estados */}
+          <section className="space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-2xl font-bold text-white">
+                  Partidas e Registro de Placares ({filteredMatches.length})
+                </h2>
+                <p className="text-xs text-[#A1A1AA]">
+                  Diferenciação direta entre partida encerrada, resultado pendente de validação e resultado validado.
+                </p>
+              </div>
+              <div className="flex flex-wrap gap-1.5">
+                {(
+                  [
+                    { id: 'all', label: 'Todas' },
+                    { id: 'active', label: 'Agendadas / Ao vivo' },
+                    { id: 'pending', label: 'Resultado pendente' },
+                    { id: 'completed', label: 'Encerradas / Validadas' },
+                    { id: 'standalone', label: 'Avulsas' },
+                  ] as const
+                ).map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setMatchFilter(f.id)}
+                    className={`px-3 min-h-[36px] rounded-md border text-xs font-medium transition-colors ${
+                      matchFilter === f.id
+                        ? 'bg-[#202027] border-[#DC172B] text-white'
+                        : 'bg-[#15151A] border-white/8 text-[#A1A1AA] hover:text-white'
+                    }`}
                   >
-                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                      <div>
-                        <p className="text-xs text-[#EF3340] font-semibold">
-                          {cand.tournamentName} · {cand.mode} ({cand.map})
-                        </p>
-                        <p className="text-base font-bold text-white">
-                          {cand.teamAName} × {cand.teamBName}
-                        </p>
-                        <p className="text-[11px] font-mono-tabular text-[#71717A]">
-                          Battle ID: {cand.battleId} · Horário: {cand.battleTime}
-                        </p>
-                      </div>
-                      <div className="flex flex-wrap gap-2">
-                        <button
-                          type="button"
-                          disabled={trackerBusy}
-                          onClick={() => void handleResolveCandidate(cand, 'approve', 'teamA')}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#16A34A] hover:bg-[#15803D] rounded text-xs font-semibold text-white"
-                        >
-                          <Check className="w-3.5 h-3.5" />
-                          Vitória {cand.teamAName}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={trackerBusy}
-                          onClick={() => void handleResolveCandidate(cand, 'approve', 'teamB')}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#202027] hover:bg-[#2B2B35] border border-white/15 rounded text-xs font-semibold text-white"
-                        >
-                          <Check className="w-3.5 h-3.5" />
-                          Vitória {cand.teamBName}
-                        </button>
-                        <button
-                          type="button"
-                          disabled={trackerBusy}
-                          onClick={() => void handleResolveCandidate(cand, 'reject')}
-                          className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#DC172B]/20 hover:bg-[#DC172B] border border-[#DC172B]/40 rounded text-xs font-semibold text-white"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                          Descartar
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs bg-[#0D0D10] border border-white/8 rounded p-3">
-                      <div>
-                        <p className="text-[#71717A]">Tags identificadas ({cand.teamAName}):</p>
-                        <p className="font-mono-tabular text-white">
-                          {cand.matchedTeamATags?.join(', ') || 'Nenhuma'}
-                        </p>
-                        {cand.teamABrawlers?.length > 0 && (
-                          <p className="text-[11px] text-[#A1A1AA] mt-0.5">
-                            Brawlers: {cand.teamABrawlers.join(', ')}
-                          </p>
-                        )}
-                      </div>
-                      <div>
-                        <p className="text-[#71717A]">Tags identificadas ({cand.teamBName}):</p>
-                        <p className="font-mono-tabular text-white">
-                          {cand.matchedTeamBTags?.join(', ') || 'Nenhuma'}
-                        </p>
-                        {cand.teamBBrawlers?.length > 0 && (
-                          <p className="text-[11px] text-[#A1A1AA] mt-0.5">
-                            Brawlers: {cand.teamBBrawlers.join(', ')}
-                          </p>
-                        )}
-                      </div>
-                    </div>
-
-                    {cand.reasons?.length > 0 && (
-                      <div className="text-xs text-[#D97706] space-y-0.5">
-                        {cand.reasons.map((reason, i) => (
-                          <p key={i}>• {reason}</p>
-                        ))}
-                      </div>
-                    )}
-                  </div>
+                    {f.label}
+                  </button>
                 ))}
               </div>
-            )}
-          </section>
+            </div>
 
-          {/* Logs do Match Tracker */}
-          <section className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-3">
-            <h3 className="text-sm font-bold text-white">Logs de Sincronização e Monitoramento</h3>
-            {!trackerStatus?.logs || trackerStatus.logs.length === 0 ? (
-              <p className="text-xs text-[#71717A]">Nenhum ciclo do Match Tracker registrado ainda.</p>
+            {filteredMatches.length === 0 ? (
+              <EmptyState
+                title="Nenhuma partida encontrada neste filtro"
+                description="Altere o filtro acima, gere a fase de grupos de um campeonato ou agende uma partida avulsa."
+              />
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs">
-                  <thead>
-                    <tr className="text-[#71717A] border-b border-white/8">
-                      <th className="py-2 text-left">Status</th>
-                      <th className="py-2 text-right">Jogadores</th>
-                      <th className="py-2 text-right">Novas Batalhas</th>
-                      <th className="py-2 text-right">Auto-Reg</th>
-                      <th className="py-2 text-right">Fila</th>
-                      <th className="py-2 text-right">Erros</th>
-                      <th className="py-2 text-right">Duração</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {trackerStatus.logs.map((log) => (
-                      <tr key={log.id} className="border-b border-white/5 last:border-none">
-                        <td className="py-2 font-mono-tabular text-white">{log.status}</td>
-                        <td className="py-2 text-right font-mono-tabular">{log.syncedPlayers}</td>
-                        <td className="py-2 text-right font-mono-tabular">{log.newBattles}</td>
-                        <td className="py-2 text-right font-mono-tabular text-[#16A34A]">
-                          {log.autoMatchedGames ?? 0}
-                        </td>
-                        <td className="py-2 text-right font-mono-tabular text-[#D97706]">
-                          {log.pendingConfirmations ?? 0}
-                        </td>
-                        <td className="py-2 text-right font-mono-tabular text-[#EF3340]">
-                          {log.errorCount}
-                        </td>
-                        <td className="py-2 text-right font-mono-tabular text-[#71717A]">
-                          {log.durationMs}ms
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+              <div className="space-y-2.5">
+                {filteredMatches.map((m) => {
+                  const pendingCount = pendingByMatchId.get(m.id) || 0;
+                  const stateDesc = classifyMatchResultState(m, pendingCount);
+                  return (
+                    <div
+                      key={m.id}
+                      className="bg-[#15151A] border border-white/8 rounded-lg p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-mono-tabular text-[#A1A1AA]">
+                          <span>
+                            {m.stage === 'groups'
+                              ? `${m.tournamentName || 'Campeonato'} · Grupo ${m.groupName} · Rodada ${m.round ?? 1}`
+                              : m.stage === 'final'
+                                ? `${m.tournamentName || 'Campeonato'} · Grande Final`
+                                : m.stage === 'playoffs'
+                                  ? `${m.tournamentName || 'Campeonato'} · Playoffs ${m.bracketSlot || ''}`
+                                  : m.tournamentName || 'Confronto avulso'}
+                          </span>
+                          <span className="text-[#71717A]">·</span>
+                          <span>{m.format}</span>
+                          <span className="text-[#71717A]">·</span>
+                          <span>{formatFirestoreDate(m.scheduledAt)}</span>
+                          <span className="text-[#71717A]">·</span>
+                          {renderMatchStateLine(m)}
+                        </div>
+                        <p className="text-base font-bold text-white font-mono-tabular">
+                          {m.teamAName || m.teamName} ({m.nxfScore ?? 0}) × ({m.opponentScore ?? 0}){' '}
+                          {m.teamBName || m.opponentName}
+                        </p>
+                        <p className="text-xs text-[#71717A]">{stateDesc.description}</p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        {pendingCount > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setActiveTab('validation')}
+                            className="px-3 min-h-[38px] bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 rounded-md text-xs font-semibold text-amber-300"
+                          >
+                            Validar na fila ({pendingCount})
+                          </button>
+                        )}
+                        {capabilities.canManageCompetitive &&
+                        !m.locked &&
+                        m.status !== 'completed' ? (
+                          <>
+                            <button
+                              type="button"
+                              disabled={actionBusy}
+                              onClick={() => void handleRecordGame(m, 'teamA')}
+                              className="px-3 min-h-[38px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 rounded-md text-xs font-mono-tabular text-white"
+                            >
+                              +1 {m.teamAName || m.teamName}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={actionBusy}
+                              onClick={() => void handleRecordGame(m, 'teamB')}
+                              className="px-3 min-h-[38px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 rounded-md text-xs font-mono-tabular text-white"
+                            >
+                              +1 {m.teamBName || m.opponentName}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={actionBusy}
+                              onClick={() => void handleFinalizeMatch(m)}
+                              className="px-3.5 min-h-[38px] bg-[#DC172B] hover:bg-[#EF3340] rounded-md text-xs font-semibold text-white"
+                            >
+                              Encerrar
+                            </button>
+                          </>
+                        ) : null}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </section>
@@ -1622,7 +1866,242 @@ export function CompetitiveAdminPage() {
       )}
 
       {/* ===================================================================== */}
-      {/* ABA 3: INTELIGÊNCIA BRAWL STARS (BRAWLERS, MAPAS, MODOS, EQUIPES)     */}
+      {/* ABA 3: RESULTADOS A VALIDAR (MESMA FONTE AUTORIZADA DA VISÃO GERAL)  */}
+      {/* ===================================================================== */}
+      {activeTab === 'validation' && (
+        <div className="space-y-6">
+          <div className="bg-[#15151A] border border-white/8 rounded-lg p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <h2 className="text-base font-bold text-white">
+                Resultados a Validar (NXF Match Tracker)
+              </h2>
+              <p className="text-xs text-[#A1A1AA]">
+                Leitura autorizada pelo backend Render (/api/match-tracker/status). Batalhas ambíguas ficam nesta fila até confirmação manual.
+              </p>
+            </div>
+            {capabilities.canManageCompetitive && (
+              <div className="flex flex-wrap gap-2 shrink-0">
+                <button
+                  type="button"
+                  disabled={trackerBusy}
+                  onClick={() => void loadTrackerStatus()}
+                  className="inline-flex items-center gap-1.5 px-3.5 min-h-[40px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 rounded-md text-xs font-semibold text-white"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Atualizar fila
+                </button>
+                <button
+                  type="button"
+                  disabled={trackerBusy}
+                  onClick={() => void handleRunTracker()}
+                  className="inline-flex items-center gap-1.5 px-4 min-h-[40px] bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 rounded-md text-xs font-semibold text-white"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${trackerBusy ? 'animate-spin' : ''}`} />
+                  Executar verificação agora
+                </button>
+              </div>
+            )}
+          </div>
+
+          {trackerQueryState.status === 'forbidden' ? (
+            <ErrorState
+              title="Acesso restrito a cargos competitivos"
+              description="A fila de validação de resultados é acessível apenas para Administrador Principal, Administrador Delegado com permissão competitiva, Gestor ou Técnico."
+            />
+          ) : trackerQueryState.status === 'loading' ? (
+            <LoadingSkeleton rows={3} />
+          ) : trackerQueryState.status === 'error' ? (
+            <ErrorState
+              title="Não foi possível carregar a fila de validação"
+              description={trackerQueryState.message}
+              onRetry={() => void loadTrackerStatus()}
+            />
+          ) : (
+            <>
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                <div className="bg-[#15151A] border border-white/8 rounded-lg p-4">
+                  <p className="text-[11px] text-[#A1A1AA]">Status do último ciclo</p>
+                  <p className="text-sm font-bold font-mono-tabular text-white mt-1">
+                    {trackerQueryState.data.lastStatus || 'Aguardando'}
+                  </p>
+                </div>
+                <div className="bg-[#15151A] border border-white/8 rounded-lg p-4">
+                  <p className="text-[11px] text-[#A1A1AA]">Jogadores verificados</p>
+                  <p className="text-xl font-bold font-mono-tabular text-white mt-1">
+                    {trackerQueryState.data.lastPolledPlayers}
+                  </p>
+                </div>
+                <div className="bg-[#15151A] border border-white/8 rounded-lg p-4">
+                  <p className="text-[11px] text-[#A1A1AA]">Jogos auto-registrados</p>
+                  <p className="text-xl font-bold font-mono-tabular text-[#16A34A] mt-1">
+                    {trackerQueryState.data.lastAutoRegisteredGames}
+                  </p>
+                </div>
+                <div className="bg-[#15151A] border border-white/8 rounded-lg p-4">
+                  <p className="text-[11px] text-[#A1A1AA]">Pendentes na fila</p>
+                  <p className="text-xl font-bold font-mono-tabular text-[#D97706] mt-1">
+                    {trackerQueryState.data.pendingCandidates.length}
+                  </p>
+                </div>
+              </div>
+
+              <section className="space-y-3">
+                <h3 className="font-display text-xl font-bold text-white">
+                  Fila de Confirmação Administrativa ({trackerQueryState.data.pendingCandidates.length})
+                </h3>
+                {trackerQueryState.data.pendingCandidates.length === 0 ? (
+                  <EmptyState
+                    title="Nenhum resultado aguardando validação"
+                    description="Quando o Match Tracker detectar uma batalha ambígua ou com conflito parcial, ela aparecerá aqui para aprovação ou descarte."
+                  />
+                ) : (
+                  <div className="space-y-3">
+                    {trackerQueryState.data.pendingCandidates.map((cand) => (
+                      <div
+                        key={cand.id}
+                        className="bg-[#15151A] border border-[#D97706]/40 rounded-lg p-4 space-y-3"
+                      >
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                          <div>
+                            <p className="text-xs text-[#EF3340] font-semibold">
+                              {cand.tournamentName} · {cand.mode} ({cand.map})
+                            </p>
+                            <p className="text-base font-bold text-white">
+                              {cand.teamAName} × {cand.teamBName}
+                            </p>
+                            <p className="text-[11px] font-mono-tabular text-[#71717A]">
+                              Battle ID: {cand.battleId} · Horário: {cand.battleTime}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              disabled={trackerBusy}
+                              onClick={() => void handleResolveCandidate(cand, 'approve', 'teamA')}
+                              className="inline-flex items-center gap-1 px-3 min-h-[38px] bg-[#16A34A] hover:bg-[#15803D] rounded-md text-xs font-semibold text-white"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              Vitória {cand.teamAName}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={trackerBusy}
+                              onClick={() => void handleResolveCandidate(cand, 'approve', 'teamB')}
+                              className="inline-flex items-center gap-1 px-3 min-h-[38px] bg-[#202027] hover:bg-[#2B2B35] border border-white/15 rounded-md text-xs font-semibold text-white"
+                            >
+                              <Check className="w-3.5 h-3.5" />
+                              Vitória {cand.teamBName}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={trackerBusy}
+                              onClick={() => void handleResolveCandidate(cand, 'reject')}
+                              className="inline-flex items-center gap-1 px-3 min-h-[38px] bg-[#DC172B]/20 hover:bg-[#DC172B] border border-[#DC172B]/40 rounded-md text-xs font-semibold text-white"
+                            >
+                              <X className="w-3.5 h-3.5" />
+                              Descartar
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs bg-[#0D0D10] border border-white/8 rounded p-3">
+                          <div>
+                            <p className="text-[#71717A]">
+                              Tags identificadas ({cand.teamAName}):
+                            </p>
+                            <p className="font-mono-tabular text-white">
+                              {cand.matchedTeamATags?.join(', ') || 'Nenhuma'}
+                            </p>
+                            {cand.teamABrawlers?.length > 0 && (
+                              <p className="text-[11px] text-[#A1A1AA] mt-0.5">
+                                Brawlers: {cand.teamABrawlers.join(', ')}
+                              </p>
+                            )}
+                          </div>
+                          <div>
+                            <p className="text-[#71717A]">
+                              Tags identificadas ({cand.teamBName}):
+                            </p>
+                            <p className="font-mono-tabular text-white">
+                              {cand.matchedTeamBTags?.join(', ') || 'Nenhuma'}
+                            </p>
+                            {cand.teamBBrawlers?.length > 0 && (
+                              <p className="text-[11px] text-[#A1A1AA] mt-0.5">
+                                Brawlers: {cand.teamBBrawlers.join(', ')}
+                              </p>
+                            )}
+                          </div>
+                        </div>
+
+                        {cand.reasons?.length > 0 && (
+                          <div className="text-xs text-[#D97706] space-y-0.5">
+                            {cand.reasons.map((reason, i) => (
+                              <p key={i}>• {reason}</p>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </section>
+
+              <section className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-3">
+                <h3 className="text-sm font-bold text-white">
+                  Logs de Sincronização e Monitoramento
+                </h3>
+                {trackerQueryState.data.logs.length === 0 ? (
+                  <p className="text-xs text-[#71717A]">
+                    Nenhum ciclo do Match Tracker registrado ainda.
+                  </p>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead>
+                        <tr className="text-[#71717A] border-b border-white/8">
+                          <th className="py-2 text-left">Status</th>
+                          <th className="py-2 text-right">Jogadores</th>
+                          <th className="py-2 text-right">Novas Batalhas</th>
+                          <th className="py-2 text-right">Auto-Reg</th>
+                          <th className="py-2 text-right">Fila</th>
+                          <th className="py-2 text-right">Erros</th>
+                          <th className="py-2 text-right">Duração</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {trackerQueryState.data.logs.map((log) => (
+                          <tr key={log.id} className="border-b border-white/5 last:border-none">
+                            <td className="py-2 font-mono-tabular text-white">{log.status}</td>
+                            <td className="py-2 text-right font-mono-tabular">
+                              {log.syncedPlayers}
+                            </td>
+                            <td className="py-2 text-right font-mono-tabular">{log.newBattles}</td>
+                            <td className="py-2 text-right font-mono-tabular text-[#16A34A]">
+                              {log.autoMatchedGames ?? 0}
+                            </td>
+                            <td className="py-2 text-right font-mono-tabular text-[#D97706]">
+                              {log.pendingConfirmations ?? 0}
+                            </td>
+                            <td className="py-2 text-right font-mono-tabular text-[#EF3340]">
+                              {log.errorCount}
+                            </td>
+                            <td className="py-2 text-right font-mono-tabular text-[#71717A]">
+                              {log.durationMs}ms
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+            </>
+          )}
+        </div>
+      )}
+
+      {/* ===================================================================== */}
+      {/* ABA 4: INTELIGÊNCIA BRAWL                                             */}
       {/* ===================================================================== */}
       {activeTab === 'intelligence' && (
         <div className="space-y-6">
@@ -1635,25 +2114,25 @@ export function CompetitiveAdminPage() {
                 <Search className="w-4 h-4 text-[#EF3340]" />
                 Consultar e Validar Brawl Tag (API Oficial)
               </h2>
-              <div className="flex gap-2">
+              <div className="flex flex-col sm:flex-row gap-2">
                 <input
                   type="text"
                   required
                   value={lookupTag}
                   onChange={(e) => setLookupTag(e.target.value.toUpperCase())}
                   placeholder="#2PP ou Tag do jogador"
-                  className="flex-1 bg-[#0D0D10] border border-white/12 rounded px-3 py-2 text-xs font-mono-tabular uppercase text-white"
+                  className="flex-1 min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-xs font-mono-tabular uppercase text-white"
                 />
                 <button
                   type="submit"
                   disabled={intelBusy}
-                  className="px-4 py-2 bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 rounded text-xs font-semibold text-white shrink-0"
+                  className="px-4 min-h-[42px] bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 rounded-md text-xs font-semibold text-white shrink-0"
                 >
                   Consultar
                 </button>
               </div>
               {lookupResult && (
-                <div className="bg-[#0D0D10] border border-white/8 rounded p-3.5 space-y-2 text-xs">
+                <div className="bg-[#0D0D10] border border-white/8 rounded-md p-3.5 space-y-2 text-xs">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="font-bold text-white text-sm">
                       {lookupResult.name}{' '}
@@ -1703,7 +2182,7 @@ export function CompetitiveAdminPage() {
                   type="button"
                   disabled={intelBusy}
                   onClick={() => void handleSyncBrawlNow()}
-                  className="inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-[#202027] hover:bg-[#2B2B35] border border-white/12 disabled:opacity-50 rounded text-xs font-semibold text-white"
+                  className="inline-flex items-center justify-center gap-1.5 px-4 min-h-[40px] bg-[#202027] hover:bg-[#2B2B35] border border-white/12 disabled:opacity-50 rounded-md text-xs font-semibold text-white"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${intelBusy ? 'animate-spin' : ''}`} />
                   Sincronizar Stats + Battlelogs
@@ -1712,17 +2191,23 @@ export function CompetitiveAdminPage() {
             </div>
           </div>
 
-          {!analytics ||
-          (analytics.orgBrawlers.length === 0 &&
-            analytics.players.length === 0 &&
-            analytics.teams.length === 0) ? (
+          {analyticsState.status === 'loading' ? (
+            <LoadingSkeleton rows={3} />
+          ) : analyticsState.status === 'error' ? (
+            <ErrorState
+              title="Falha ao carregar Inteligência Brawl"
+              description={analyticsState.message}
+              onRetry={() => void loadAnalytics()}
+            />
+          ) : analyticsState.data.orgBrawlers.length === 0 &&
+            analyticsState.data.players.length === 0 &&
+            analyticsState.data.teams.length === 0 ? (
             <EmptyState
               title="Nenhuma métrica de battlelog coletada ainda"
               description="Aprove as Brawl Tags dos jogadores no NXF System e execute a sincronização para alimentar o painel de Brawlers, Mapas, Modos e Desempenho por Equipe."
             />
           ) : (
             <div className="space-y-6">
-              {/* Brawlers + Modos */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                 <div className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-3">
                   <h3 className="text-sm font-bold text-white">
@@ -1739,8 +2224,11 @@ export function CompetitiveAdminPage() {
                         </tr>
                       </thead>
                       <tbody>
-                        {analytics.orgBrawlers.slice(0, 12).map((b) => (
-                          <tr key={b.brawlerName} className="border-b border-white/5 last:border-none">
+                        {analyticsState.data.orgBrawlers.slice(0, 12).map((b) => (
+                          <tr
+                            key={b.brawlerName}
+                            className="border-b border-white/5 last:border-none"
+                          >
                             <td className="py-2 font-medium text-white">{b.brawlerName}</td>
                             <td className="py-2 text-right font-mono-tabular text-[#A1A1AA]">
                               {b.battles}
@@ -1771,7 +2259,7 @@ export function CompetitiveAdminPage() {
                         </tr>
                       </thead>
                       <tbody>
-                        {analytics.orgMaps.slice(0, 12).map((m) => (
+                        {analyticsState.data.orgMaps.slice(0, 12).map((m) => (
                           <tr
                             key={`${m.mode}-${m.map}`}
                             className="border-b border-white/5 last:border-none"
@@ -1799,7 +2287,6 @@ export function CompetitiveAdminPage() {
                 </div>
               </div>
 
-              {/* Desempenho Individual & Coletivo */}
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                 <div className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-3">
                   <h3 className="text-sm font-bold text-white">Desempenho Individual por Jogador</h3>
@@ -1814,7 +2301,7 @@ export function CompetitiveAdminPage() {
                         </tr>
                       </thead>
                       <tbody>
-                        {analytics.players.map((p) => (
+                        {analyticsState.data.players.map((p) => (
                           <tr key={p.uid} className="border-b border-white/5 last:border-none">
                             <td className="py-2">
                               <span className="font-medium text-white">
@@ -1847,25 +2334,20 @@ export function CompetitiveAdminPage() {
                       <thead>
                         <tr className="text-[#71717A] border-b border-white/8">
                           <th className="py-1.5 text-left">Equipe</th>
-                          <th className="py-1.5 text-right">Total / Squad</th>
-                          <th className="py-1.5 text-right">V / D</th>
+                          <th className="py-1.5 text-right">Batalhas</th>
+                          <th className="py-1.5 text-right">Squads</th>
                           <th className="py-1.5 text-right">WR</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {analytics.teams.map((tm) => (
+                        {analyticsState.data.teams.map((tm) => (
                           <tr key={tm.teamId} className="border-b border-white/5 last:border-none">
-                            <td className="py-2">
-                              <span className="font-medium text-white">{tm.teamName}</span>
-                              <span className="block text-[10px] font-mono-tabular text-[#71717A]">
-                                {tm.memberTags.length} tag(s) ativa(s)
-                              </span>
+                            <td className="py-2 font-medium text-white">{tm.teamName}</td>
+                            <td className="py-2 text-right font-mono-tabular text-[#A1A1AA]">
+                              {tm.totalBattles}
                             </td>
                             <td className="py-2 text-right font-mono-tabular text-[#A1A1AA]">
-                              {tm.totalBattles} / {tm.squadBattles}
-                            </td>
-                            <td className="py-2 text-right font-mono-tabular text-[#A1A1AA]">
-                              {tm.wins}/{tm.losses}
+                              {tm.squadBattles}
                             </td>
                             <td className="py-2 text-right font-mono-tabular font-semibold text-white">
                               {tm.winRate}%

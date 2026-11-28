@@ -18,13 +18,20 @@ import {
 import { db } from '../../lib/firebase';
 import { apiFetch } from '../../lib/apiClient';
 import { useAuth } from '../../context/AuthContext';
-import { formatFirestoreDate, ROLE_LABELS } from '../../lib/permissions';
+import { ROLE_LABELS } from '../../lib/permissions';
 import { buildPanelNavigation } from '../../lib/panelNavigation';
+import {
+  describeBrawlDiagnostic,
+  type BrawlStatusSnapshot,
+} from '../../lib/brawlDiagnostics';
+import {
+  fetchMatchTrackerStatus,
+  type MatchTrackerCandidateItem,
+} from '../../lib/competitiveService';
 import { ErrorState, LoadingSkeleton } from '../../components/common/StateViews';
 import type {
   Application,
   Match,
-  MatchTrackerCandidate,
   Team,
   TeamMembership,
 } from '../../types/nxf';
@@ -33,21 +40,6 @@ type QueryState<T> =
   | { status: 'loading' }
   | { status: 'ready'; data: T }
   | { status: 'error'; message: string };
-
-interface BrawlDiagnosticStatus {
-  brawlTokenConfigured: boolean;
-  brawlApiConfigured: boolean;
-  egressProxyConfigured: boolean;
-  intervalHours: number;
-  running: boolean;
-  lastRunAt: string | null;
-  lastSuccessAt: string | null;
-  lastStatus: string;
-  lastHttpStatus: number | null;
-  lastError: string | null;
-  lastSuccessCount: number;
-  lastErrorCount: number;
-}
 
 interface OperationalPendency {
   id: string;
@@ -58,13 +50,6 @@ interface OperationalPendency {
   severity: 'high' | 'medium';
   actionLabel: string;
   to: string;
-}
-
-function formatIsoShort(iso: string | null | undefined): string {
-  if (!iso) return 'Ainda não executada';
-  const parsed = Date.parse(iso);
-  if (!Number.isFinite(parsed)) return iso;
-  return formatFirestoreDate(new Date(parsed));
 }
 
 export function DashboardPage() {
@@ -78,7 +63,7 @@ export function DashboardPage() {
   const [applicationsState, setApplicationsState] = useState<QueryState<Application[]>>({
     status: 'loading',
   });
-  const [trackerState, setTrackerState] = useState<QueryState<MatchTrackerCandidate[]>>({
+  const [trackerState, setTrackerState] = useState<QueryState<MatchTrackerCandidateItem[]>>({
     status: 'loading',
   });
   const [liveMatchesState, setLiveMatchesState] = useState<QueryState<Match[]>>({
@@ -93,7 +78,7 @@ export function DashboardPage() {
   const [brawlDiagState, setBrawlDiagState] = useState<
     | { status: 'idle' }
     | { status: 'loading' }
-    | { status: 'ready'; data: BrawlDiagnosticStatus }
+    | { status: 'ready'; data: BrawlStatusSnapshot }
     | { status: 'error'; message: string }
   >({ status: 'idle' });
 
@@ -283,35 +268,6 @@ export function DashboardPage() {
       setApplicationsState({ status: 'ready', data: [] });
     }
 
-    // Fila de validação do Match Tracker (somente para cargos competitivos)
-    if (capabilities.canManageCompetitive) {
-      setTrackerState({ status: 'loading' });
-      unsubs.push(
-        onSnapshot(
-          query(
-            collection(db, 'matchTrackerCandidates'),
-            where('status', '==', 'pending_review'),
-            limit(100)
-          ),
-          (snap) => {
-            const list = snap.docs.map((d) => ({
-              id: d.id,
-              ...(d.data() as Omit<MatchTrackerCandidate, 'id'>),
-            }));
-            setTrackerState({ status: 'ready', data: list });
-          },
-          (err) => {
-            setTrackerState({
-              status: 'error',
-              message: err.message || 'Falha ao consultar fila de validação de resultados.',
-            });
-          }
-        )
-      );
-    } else {
-      setTrackerState({ status: 'ready', data: [] });
-    }
-
     return () => unsubs.forEach((u) => u());
   }, [
     firebaseUser,
@@ -322,6 +278,32 @@ export function DashboardPage() {
     scopedRecruitmentTeams,
   ]);
 
+  // Fila de validação do Match Tracker via endpoint autorizado do backend
+  // (mesma fonte da Central Competitiva, evitando falhas de permissão direta no cliente)
+  const loadTrackerQueue = useCallback(async () => {
+    if (!firebaseUser || !capabilities.canManageCompetitive) {
+      setTrackerState({ status: 'ready', data: [] });
+      return;
+    }
+    setTrackerState({ status: 'loading' });
+    try {
+      const data = await fetchMatchTrackerStatus();
+      setTrackerState({ status: 'ready', data: data.pendingCandidates || [] });
+    } catch (err) {
+      setTrackerState({
+        status: 'error',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Falha ao consultar fila de validação de resultados no servidor.',
+      });
+    }
+  }, [firebaseUser, capabilities.canManageCompetitive]);
+
+  useEffect(() => {
+    void loadTrackerQueue();
+  }, [loadTrackerQueue, reloadKey]);
+
   // Diagnóstico da integração Supercell apenas para cargos autorizados
   const loadBrawlDiagnostics = useCallback(async () => {
     if (!firebaseUser || !canViewSupercellDiagnostics) {
@@ -330,7 +312,7 @@ export function DashboardPage() {
     }
     setBrawlDiagState({ status: 'loading' });
     try {
-      const data = await apiFetch<BrawlDiagnosticStatus>('/api/brawl/status');
+      const data = await apiFetch<BrawlStatusSnapshot>('/api/brawl/status');
       setBrawlDiagState({ status: 'ready', data });
     } catch (err) {
       setBrawlDiagState({
@@ -433,7 +415,7 @@ export function DashboardPage() {
         countLabel: count === 1 ? '1 resultado' : `${count} resultados`,
         severity: 'high',
         actionLabel: 'Validar resultados',
-        to: '/painel/competitivo',
+        to: '/painel/competitivo?tab=validation',
       });
     }
 
@@ -454,7 +436,7 @@ export function DashboardPage() {
         countLabel: count === 1 ? '1 partida' : `${count} partidas`,
         severity: 'medium',
         actionLabel: 'Atualizar placares',
-        to: '/painel/competitivo',
+        to: '/painel/competitivo?tab=matches',
       });
     }
 
@@ -758,55 +740,75 @@ export function DashboardPage() {
           {brawlDiagState.status === 'loading' ? (
             <LoadingSkeleton rows={1} />
           ) : brawlDiagState.status === 'ready' ? (
-            <div className="bg-[#15151A] border border-white/8 rounded-lg p-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
-              <div className="space-y-1.5 min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  {brawlDiagState.data.brawlApiConfigured ? (
-                    <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
-                  ) : (
-                    <Wrench className="w-4 h-4 text-amber-400 shrink-0" />
-                  )}
-                  <span className="text-sm font-semibold text-white">
-                    {brawlDiagState.data.brawlApiConfigured
-                      ? 'API oficial conectada'
-                      : 'Integração pendente ou bloqueada'}
-                  </span>
-                  <span className="text-xs text-[#71717A]">·</span>
-                  <span className="text-xs text-[#A1A1AA] font-mono-tabular">
-                    Último sucesso: {formatIsoShort(brawlDiagState.data.lastSuccessAt)}
-                  </span>
+            (() => {
+              const diag = describeBrawlDiagnostic(brawlDiagState.data);
+              const toneIcon =
+                diag.tone === 'success' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
+                ) : diag.tone === 'danger' ? (
+                  <AlertCircle className="w-4 h-4 text-[#EF3340] shrink-0" />
+                ) : (
+                  <Wrench className="w-4 h-4 text-amber-400 shrink-0" />
+                );
+              return (
+                <div className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-4">
+                  <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        {toneIcon}
+                        <span className="text-sm font-semibold text-white">
+                          {diag.statusLabel}
+                        </span>
+                        {diag.httpBadge && (
+                          <>
+                            <span className="text-xs text-[#71717A]">·</span>
+                            <span className="text-xs font-mono-tabular text-[#D4D4D8]">
+                              {diag.httpBadge}
+                            </span>
+                          </>
+                        )}
+                        <span className="text-xs text-[#71717A]">·</span>
+                        <span className="text-xs text-[#A1A1AA]">
+                          {brawlDiagState.data.egressProxyConfigured
+                            ? 'Saída via proxy configurado'
+                            : 'Saída direta Supercell'}
+                        </span>
+                      </div>
+
+                      <p className="text-xs text-[#A1A1AA] leading-relaxed">{diag.summary}</p>
+                    </div>
+
+                    <Link
+                      to="/painel/system?tab=integrations"
+                      className="self-start inline-flex items-center gap-2 px-4 min-h-[40px] rounded-md bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
+                    >
+                      <Server className="w-3.5 h-3.5 text-[#A1A1AA]" />
+                      <span>Abrir diagnóstico</span>
+                    </Link>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-3 border-t border-white/8 text-xs">
+                    <div className="space-y-0.5">
+                      <p className="text-[11px] text-[#71717A]">Última tentativa</p>
+                      <p className="font-mono-tabular text-[#E4E4E7]">
+                        {diag.lastAttemptLabel}
+                        {diag.httpBadge ? ` (${diag.httpBadge})` : ''}
+                      </p>
+                    </div>
+                    <div className="space-y-0.5">
+                      <p className="text-[11px] text-[#71717A]">Último sucesso confirmado</p>
+                      <p className="font-mono-tabular text-[#E4E4E7]">
+                        {diag.lastSuccessLabel}
+                      </p>
+                    </div>
+                    <div className="space-y-0.5">
+                      <p className="text-[11px] text-[#71717A]">Próxima ação</p>
+                      <p className="text-[#D4D4D8] leading-snug">{diag.nextAction}</p>
+                    </div>
+                  </div>
                 </div>
-
-                <p className="text-xs text-[#A1A1AA] leading-relaxed">
-                  {brawlDiagState.data.brawlApiConfigured ? (
-                    <>
-                      Sincronização periódica a cada{' '}
-                      <span className="font-mono-tabular text-white">
-                        {brawlDiagState.data.intervalHours}h
-                      </span>
-                      {' · '}
-                      <span className="font-mono-tabular text-white">
-                        {brawlDiagState.data.lastSuccessCount}
-                      </span>{' '}
-                      perfis atualizados no último ciclo.
-                    </>
-                  ) : (
-                    brawlDiagState.data.lastError ||
-                    (!brawlDiagState.data.brawlTokenConfigured
-                      ? 'Token BRAWL_STARS_API_TOKEN não configurado no servidor backend.'
-                      : 'Valide o token e o IP autorizado no portal da Supercell pelo módulo Sistema.')
-                  )}
-                </p>
-              </div>
-
-              <Link
-                to="/painel/system"
-                className="self-start lg:self-center inline-flex items-center gap-2 px-4 min-h-[40px] rounded-md bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
-              >
-                <Server className="w-3.5 h-3.5 text-[#A1A1AA]" />
-                <span>Abrir diagnóstico</span>
-              </Link>
-            </div>
+              );
+            })()
           ) : brawlDiagState.status === 'error' ? (
             <div className="bg-[#15151A] border border-white/8 rounded-lg p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
               <div className="space-y-1">

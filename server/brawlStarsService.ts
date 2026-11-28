@@ -9,11 +9,24 @@ const RETRY_BASE_DELAY_MS = 400;
 const MAX_API_RETRIES = 2;
 const JOB_DOC_PATH = 'systemJobs/brawlStarsSync';
 
+export type BrawlDiagnosticCategory =
+  | 'operational'
+  | 'missing_config'
+  | 'awaiting_verification'
+  | 'auth_rejected'
+  | 'tag_not_found'
+  | 'temporary_unavailable';
+
+export type BrawlAuthFailureKind = 'invalid_ip' | 'invalid_authorization' | 'unknown' | null;
+
 export interface BrawlSyncResult {
   ok: boolean;
   skipped?: boolean;
   reason?: string;
   brawlApiConfigured: boolean;
+  diagnosticCategory?: BrawlDiagnosticCategory;
+  authFailureKind?: BrawlAuthFailureKind;
+  nextAction?: string;
   httpStatus?: number | null;
   error?: string | null;
   syncedCount: number;
@@ -26,6 +39,9 @@ export interface BrawlSyncResult {
 export interface BrawlTestResult {
   ok: boolean;
   brawlApiConfigured: boolean;
+  diagnosticCategory: BrawlDiagnosticCategory;
+  authFailureKind: BrawlAuthFailureKind;
+  nextAction: string;
   httpStatus: number | null;
   error: string | null;
   playerName?: string;
@@ -137,6 +153,10 @@ export interface ComputedTeamAnalytics {
 export interface BrawlStatusSnapshot {
   brawlTokenConfigured: boolean;
   brawlApiConfigured: boolean;
+  isOperational: boolean;
+  diagnosticCategory: BrawlDiagnosticCategory;
+  authFailureKind: BrawlAuthFailureKind;
+  nextAction: string;
   egressProxyConfigured: boolean;
   apiBaseUrl: string;
   intervalHours: number;
@@ -179,21 +199,104 @@ export function normalizeBrawlTag(raw: unknown): string {
   return clean.startsWith('#') ? clean : `#${clean}`;
 }
 
-export function classifySupercellFailure(status: number, bodyText: string): string {
+export function normalizeBrawlToken(raw: unknown): string {
+  let clean = String(raw || '').trim();
+  if (!clean) return '';
+  if (
+    (clean.startsWith('"') && clean.endsWith('"')) ||
+    (clean.startsWith("'") && clean.endsWith("'"))
+  ) {
+    clean = clean.slice(1, -1).trim();
+  }
+  if (/^bearer\s+/i.test(clean)) {
+    clean = clean.replace(/^bearer\s+/i, '').trim();
+  }
+  // Strip accidental line breaks pasted into environment variables
+  clean = clean.replace(/[\r\n]+/g, '').trim();
+  return clean;
+}
+
+export interface SupercellFailureClassification {
+  category: Exclude<BrawlDiagnosticCategory, 'operational' | 'missing_config' | 'awaiting_verification'>;
+  authFailureKind: BrawlAuthFailureKind;
+  message: string;
+  nextAction: string;
+}
+
+export function classifySupercellFailureDetailed(
+  status: number,
+  bodyText: string,
+  egressProxyConfigured = false
+): SupercellFailureClassification {
   const lower = bodyText.toLowerCase();
-  if (status === 403 && (lower.includes('invalidip') || lower.includes('ip'))) {
-    return 'HTTP 403 (accessDenied.invalidIp): O IP de saída atual do servidor não está autorizado na chave da API da Supercell. Render Starter usa IPs dinâmicos; configure um proxy/relay de IP fixo em BRAWL_STARS_API_BASE_URL ou autorize os IPs de saída.';
+  const compactDetail = bodyText.replace(/\s+/g, ' ').trim().slice(0, 140);
+
+  if (status === 404) {
+    return {
+      category: 'tag_not_found',
+      authFailureKind: null,
+      message:
+        'HTTP 404: A tag consultada não foi encontrada na API da Supercell. A integração só é marcada como operacional após uma resposta HTTP 200 com uma tag válida.',
+      nextAction:
+        'Teste novamente com uma Brawl Tag existente (ex.: de um jogador ativo) para confirmar uma resposta HTTP 200 real.',
+    };
   }
+
+  if (status === 403 && (lower.includes('invalidip') || lower.includes('invalid ip'))) {
+    return {
+      category: 'auth_rejected',
+      authFailureKind: 'invalid_ip',
+      message:
+        'HTTP 403 (accessDenied.invalidIp): O IP de saída atual não está autorizado na chave da Supercell. Render Starter usa IPs dinâmicos; verifique o IP fixo do proxy em BRAWL_STARS_API_BASE_URL e a lista de IPs autorizados no Supercell Developer Portal.',
+      nextAction: egressProxyConfigured
+        ? 'Confirme no Supercell Developer Portal se o IP público do proxy configurado em BRAWL_STARS_API_BASE_URL está autorizado na chave.'
+        : 'Configure um proxy/relay de IP fixo em BRAWL_STARS_API_BASE_URL no Render e cadastre o IP desse proxy no Supercell Developer Portal.',
+    };
+  }
+
   if (status === 401 || status === 403) {
-    return `HTTP ${status}: Token da API Brawl Stars rejeitado ou sem autorização (${bodyText.slice(0, 140)}).`;
+    const mentionsInvalidAuth =
+      lower.includes('invalid authorization') ||
+      lower.includes('accessdenied') ||
+      lower.includes('unauthorized');
+    return {
+      category: 'auth_rejected',
+      authFailureKind: mentionsInvalidAuth ? 'invalid_authorization' : 'unknown',
+      message: `HTTP ${status}: Autorização rejeitada pela API Brawl Stars (${compactDetail || 'Invalid authorization'}). Verifique se BRAWL_STARS_API_TOKEN é uma chave ativa do Brawl Stars sem prefixo extra e se o proxy encaminha o cabeçalho Authorization intacto.`,
+      nextAction: egressProxyConfigured
+        ? 'No Render, confirme BRAWL_STARS_API_TOKEN (chave válida do Brawl Stars, sem aspas ou "Bearer ") e valide se o proxy em BRAWL_STARS_API_BASE_URL encaminha o header Authorization sem sobrescrevê-lo.'
+        : 'No Render, confirme se BRAWL_STARS_API_TOKEN corresponde a uma chave ativa do Brawl Stars no Supercell Developer Portal (sem aspas ou "Bearer ") e se o IP está autorizado.',
+    };
   }
+
   if (status === 429) {
-    return 'HTTP 429: Limite de requisições da API Brawl Stars atingido temporariamente.';
+    return {
+      category: 'temporary_unavailable',
+      authFailureKind: null,
+      message: 'HTTP 429: Limite de requisições da API Brawl Stars atingido temporariamente.',
+      nextAction: 'Aguarde alguns minutos e execute um novo teste ou sincronização.',
+    };
   }
+
   if (status >= 500) {
-    return `HTTP ${status}: API oficial da Brawl Stars em manutenção ou indisponível.`;
+    return {
+      category: 'temporary_unavailable',
+      authFailureKind: null,
+      message: `HTTP ${status}: API oficial da Brawl Stars (ou proxy de saída) temporariamente indisponível ou em manutenção.`,
+      nextAction: 'Aguarde a normalização da Supercell/proxy e repita o teste com uma tag válida.',
+    };
   }
-  return `HTTP ${status}: Falha na consulta à API Brawl Stars.`;
+
+  return {
+    category: 'temporary_unavailable',
+    authFailureKind: null,
+    message: `HTTP ${status}: Falha inesperada na consulta à API Brawl Stars${compactDetail ? ` (${compactDetail})` : ''}.`,
+    nextAction: 'Revise a URL configurada em BRAWL_STARS_API_BASE_URL no Render e repita o teste.',
+  };
+}
+
+export function classifySupercellFailure(status: number, bodyText: string): string {
+  return classifySupercellFailureDetailed(status, bodyText).message;
 }
 
 function formatTs(val: unknown): string | null {
@@ -263,12 +366,13 @@ export async function fetchBrawlApiWithRetry(
   const sleepImpl = deps?.sleepImpl || defaultSleep;
   const maxRetries = deps?.maxRetries ?? MAX_API_RETRIES;
 
+  const normalizedToken = normalizeBrawlToken(token);
   let lastError: unknown = null;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       const res = await fetchImpl(url, {
         headers: {
-          Authorization: `Bearer ${token}`,
+          Authorization: `Bearer ${normalizedToken}`,
           Accept: 'application/json',
         },
       });
@@ -1091,10 +1195,118 @@ export async function getCompetitiveAnalyticsSummary(db: Firestore) {
   };
 }
 
+function deriveDiagnosticState(params: {
+  tokenConfigured: boolean;
+  brawlApiConfiguredFlag: boolean;
+  egressProxyConfigured: boolean;
+  lastStatus: string;
+  lastHttpStatus: number | null;
+  lastError: string | null;
+  lastSuccessAt: string | null;
+  storedCategory?: string | null;
+  storedAuthKind?: string | null;
+}): {
+  isOperational: boolean;
+  diagnosticCategory: BrawlDiagnosticCategory;
+  authFailureKind: BrawlAuthFailureKind;
+  nextAction: string;
+} {
+  if (!params.tokenConfigured) {
+    return {
+      isOperational: false,
+      diagnosticCategory: 'missing_config',
+      authFailureKind: null,
+      nextAction:
+        'Configure BRAWL_STARS_API_TOKEN (e, se usar IP fixo, BRAWL_STARS_API_BASE_URL) no Render e execute "Testar Tag na API".',
+    };
+  }
+
+  const lastStatus = params.lastStatus;
+  const httpStatus = params.lastHttpStatus;
+  const isSuccessStatus = lastStatus === 'ok' || lastStatus === 'verified';
+  const isOperational = Boolean(
+    params.brawlApiConfiguredFlag && params.lastSuccessAt && isSuccessStatus
+  );
+
+  if (isOperational) {
+    return {
+      isOperational: true,
+      diagnosticCategory: 'operational',
+      authFailureKind: null,
+      nextAction:
+        'Integração validada por consulta HTTP 200 real. Você pode disparar sincronizações manuais ou aguardar o ciclo automático.',
+    };
+  }
+
+  if (
+    params.storedCategory === 'auth_rejected' ||
+    lastStatus === 'auth_or_ip_blocked' ||
+    lastStatus === 'auth_rejected' ||
+    httpStatus === 401 ||
+    httpStatus === 403
+  ) {
+    const detailed = classifySupercellFailureDetailed(
+      httpStatus === 401 ? 401 : 403,
+      params.lastError || '',
+      params.egressProxyConfigured
+    );
+    const kind: BrawlAuthFailureKind =
+      params.storedAuthKind === 'invalid_ip' ||
+      params.storedAuthKind === 'invalid_authorization' ||
+      params.storedAuthKind === 'unknown'
+        ? params.storedAuthKind
+        : detailed.authFailureKind;
+    return {
+      isOperational: false,
+      diagnosticCategory: 'auth_rejected',
+      authFailureKind: kind,
+      nextAction: detailed.nextAction,
+    };
+  }
+
+  if (
+    params.storedCategory === 'tag_not_found' ||
+    lastStatus === 'tag_not_found' ||
+    httpStatus === 404
+  ) {
+    return {
+      isOperational: false,
+      diagnosticCategory: 'tag_not_found',
+      authFailureKind: null,
+      nextAction:
+        'A última consulta retornou HTTP 404 (tag inexistente). Teste com uma Brawl Tag real existente para confirmar HTTP 200.',
+    };
+  }
+
+  if (
+    params.storedCategory === 'temporary_unavailable' ||
+    lastStatus === 'temporary_unavailable' ||
+    lastStatus === 'error' ||
+    httpStatus === 429 ||
+    (typeof httpStatus === 'number' && httpStatus >= 500)
+  ) {
+    return {
+      isOperational: false,
+      diagnosticCategory: 'temporary_unavailable',
+      authFailureKind: null,
+      nextAction:
+        'Falha temporária ou de rede registrada na última tentativa. Verifique a disponibilidade da API/proxy e repita o teste com uma tag válida.',
+    };
+  }
+
+  return {
+    isOperational: false,
+    diagnosticCategory: 'awaiting_verification',
+    authFailureKind: null,
+    nextAction:
+      'Token detectado, mas ainda não há consulta HTTP 200 confirmada. Execute "Testar Tag na API" com uma Brawl Tag real.',
+  };
+}
+
 export async function getBrawlSyncStatus(
   deps?: Partial<BrawlServiceDeps>
 ): Promise<BrawlStatusSnapshot> {
-  const token = (deps?.token ?? process.env.BRAWL_STARS_API_TOKEN ?? '').trim();
+  const token = normalizeBrawlToken(deps?.token ?? process.env.BRAWL_STARS_API_TOKEN ?? '');
   const apiBaseUrl = resolveApiBaseUrl(deps?.apiBaseUrl);
   const egressProxyConfigured = apiBaseUrl !== 'https://api.brawlstars.com/v1';
 
@@ -1103,6 +1315,10 @@ export async function getBrawlSyncStatus(
     return {
       brawlTokenConfigured: Boolean(token),
       brawlApiConfigured: false,
+      isOperational: false,
+      diagnosticCategory: token ? 'temporary_unavailable' : 'missing_config',
+      authFailureKind: null,
+      nextAction: 'Configure o Firebase Admin SDK no backend Render para consultar e persistir o estado da integração.',
       egressProxyConfigured,
       apiBaseUrl,
       intervalHours: DEFAULT_SYNC_INTERVAL_HOURS,
@@ -1125,10 +1341,30 @@ export async function getBrawlSyncStatus(
 
   const job = jobSnap.exists ? jobSnap.data() || {} : {};
   const settings = settingsSnap.exists ? settingsSnap.data() || {} : {};
+  const lastStatus = String(job.lastStatus || (token ? 'awaiting_verification' : 'pending_config'));
+  const lastHttpStatus = typeof job.lastHttpStatus === 'number' ? job.lastHttpStatus : null;
+  const lastError = job.lastError ? String(job.lastError) : null;
+  const lastSuccessAt = formatTs(job.lastSuccessAt);
+
+  const derived = deriveDiagnosticState({
+    tokenConfigured: Boolean(token),
+    brawlApiConfiguredFlag: Boolean(settings.brawlApiConfigured),
+    egressProxyConfigured,
+    lastStatus,
+    lastHttpStatus,
+    lastError,
+    lastSuccessAt,
+    storedCategory: job.lastDiagnosticCategory ? String(job.lastDiagnosticCategory) : null,
+    storedAuthKind: job.lastAuthFailureKind ? String(job.lastAuthFailureKind) : null,
+  });
 
   return {
     brawlTokenConfigured: Boolean(token),
-    brawlApiConfigured: Boolean(settings.brawlApiConfigured) && Boolean(token),
+    brawlApiConfigured: derived.isOperational,
+    isOperational: derived.isOperational,
+    diagnosticCategory: derived.diagnosticCategory,
+    authFailureKind: derived.authFailureKind,
+    nextAction: derived.nextAction,
     egressProxyConfigured,
     apiBaseUrl,
     intervalHours:
@@ -1140,10 +1376,10 @@ export async function getBrawlSyncStatus(
       typeof job.leaseUntilMs === 'number' &&
       job.leaseUntilMs > Date.now(),
     lastRunAt: formatTs(job.lastRunAt),
-    lastSuccessAt: formatTs(job.lastSuccessAt),
-    lastStatus: String(job.lastStatus || (token ? 'awaiting_verification' : 'pending_config')),
-    lastHttpStatus: typeof job.lastHttpStatus === 'number' ? job.lastHttpStatus : null,
-    lastError: job.lastError ? String(job.lastError) : null,
+    lastSuccessAt,
+    lastStatus,
+    lastHttpStatus,
+    lastError,
     lastSuccessCount: Number(job.lastSuccessCount || 0),
     lastErrorCount: Number(job.lastErrorCount || 0),
     lastNewBattlesCount: Number(job.lastNewBattlesCount || 0),
@@ -1154,28 +1390,51 @@ export async function testBrawlStarsApiConnection(
   rawTag: string,
   deps?: Partial<BrawlServiceDeps>
 ): Promise<BrawlTestResult> {
-  const token = (deps?.token ?? process.env.BRAWL_STARS_API_TOKEN ?? '').trim();
+  const token = normalizeBrawlToken(deps?.token ?? process.env.BRAWL_STARS_API_TOKEN ?? '');
   const apiBaseUrl = resolveApiBaseUrl(deps?.apiBaseUrl);
   const egressProxyConfigured = apiBaseUrl !== 'https://api.brawlstars.com/v1';
   const fetchImpl = deps?.fetchImpl || fetch;
   const db = deps?.db || getAdminServices().db;
+  const nowMs = deps?.nowMs ? deps.nowMs() : Date.now();
 
   if (!token) {
+    const missingMsg = 'Variável de ambiente BRAWL_STARS_API_TOKEN não configurada no servidor Render.';
+    const nextAction =
+      'Adicione BRAWL_STARS_API_TOKEN nas variáveis de ambiente do serviço no Render e repita o teste.';
     if (db) {
-      await db.doc('systemSettings/global').set(
-        {
-          brawlApiConfigured: false,
-          cloudFunctionsConfigured: false,
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
+      const now = FieldValue.serverTimestamp();
+      await Promise.all([
+        db.doc('systemSettings/global').set(
+          {
+            brawlApiConfigured: false,
+            cloudFunctionsConfigured: false,
+            updatedAt: now,
+          },
+          { merge: true }
+        ),
+        db.doc(JOB_DOC_PATH).set(
+          {
+            lastRunAt: Timestamp.fromMillis(nowMs),
+            lastRunAtMs: nowMs,
+            lastStatus: 'pending_config',
+            lastDiagnosticCategory: 'missing_config',
+            lastAuthFailureKind: null,
+            lastHttpStatus: null,
+            lastError: missingMsg,
+            updatedAt: now,
+          },
+          { merge: true }
+        ),
+      ]);
     }
     return {
       ok: false,
       brawlApiConfigured: false,
+      diagnosticCategory: 'missing_config',
+      authFailureKind: null,
+      nextAction,
       httpStatus: null,
-      error: 'Variável de ambiente BRAWL_STARS_API_TOKEN não configurada no servidor Render.',
+      error: missingMsg,
       egressProxyConfigured,
     };
   }
@@ -1185,6 +1444,9 @@ export async function testBrawlStarsApiConnection(
     return {
       ok: false,
       brawlApiConfigured: false,
+      diagnosticCategory: 'awaiting_verification',
+      authFailureKind: null,
+      nextAction: 'Informe uma Brawl Tag real (ex.: #2PP ou #ABC1234) para validar uma resposta HTTP 200.',
       httpStatus: null,
       error: 'Informe uma Brawl Tag válida (ex.: #2PP ou #ABC1234) para validar a conectividade.',
       egressProxyConfigured,
@@ -1214,7 +1476,11 @@ export async function testBrawlStarsApiConnection(
           ),
           db.doc(JOB_DOC_PATH).set(
             {
+              lastRunAt: Timestamp.fromMillis(nowMs),
+              lastRunAtMs: nowMs,
               lastStatus: 'verified',
+              lastDiagnosticCategory: 'operational',
+              lastAuthFailureKind: null,
               lastHttpStatus: res.status,
               lastError: null,
               lastSuccessAt: now,
@@ -1228,6 +1494,9 @@ export async function testBrawlStarsApiConnection(
       return {
         ok: true,
         brawlApiConfigured: true,
+        diagnosticCategory: 'operational',
+        authFailureKind: null,
+        nextAction: 'Integração operacional confirmada por resposta HTTP 200 real.',
         httpStatus: res.status,
         error: null,
         playerName: payload.name,
@@ -1237,18 +1506,25 @@ export async function testBrawlStarsApiConnection(
     }
 
     const bodyText = await res.text().catch(() => '');
-    const diagnostic =
-      res.status === 404
-        ? 'HTTP 404: Autenticação/IP aceitos pela Supercell, mas a Tag de teste informada não existe.'
-        : classifySupercellFailure(res.status, bodyText);
-    const authVerified = res.status === 404;
+    const classified = classifySupercellFailureDetailed(
+      res.status,
+      bodyText,
+      egressProxyConfigured
+    );
+    const persistedStatus =
+      classified.category === 'auth_rejected'
+        ? 'auth_or_ip_blocked'
+        : classified.category === 'tag_not_found'
+          ? 'tag_not_found'
+          : 'temporary_unavailable';
 
     if (db) {
       const now = FieldValue.serverTimestamp();
       await Promise.all([
         db.doc('systemSettings/global').set(
           {
-            brawlApiConfigured: authVerified,
+            // Somente uma consulta real HTTP 200 com tag válida confirma estado operacional
+            brawlApiConfigured: false,
             cloudFunctionsConfigured: false,
             updatedAt: now,
           },
@@ -1256,9 +1532,13 @@ export async function testBrawlStarsApiConnection(
         ),
         db.doc(JOB_DOC_PATH).set(
           {
-            lastStatus: authVerified ? 'verified' : 'error',
+            lastRunAt: Timestamp.fromMillis(nowMs),
+            lastRunAtMs: nowMs,
+            lastStatus: persistedStatus,
+            lastDiagnosticCategory: classified.category,
+            lastAuthFailureKind: classified.authFailureKind,
             lastHttpStatus: res.status,
-            lastError: diagnostic,
+            lastError: classified.message,
             updatedAt: now,
           },
           { merge: true }
@@ -1267,29 +1547,55 @@ export async function testBrawlStarsApiConnection(
     }
 
     return {
-      ok: authVerified,
-      brawlApiConfigured: authVerified,
+      ok: false,
+      brawlApiConfigured: false,
+      diagnosticCategory: classified.category,
+      authFailureKind: classified.authFailureKind,
+      nextAction: classified.nextAction,
       httpStatus: res.status,
-      error: diagnostic,
+      error: classified.message,
       egressProxyConfigured,
     };
   } catch (err) {
     const errMsg = err instanceof Error ? err.message : String(err);
+    const fullError = `Falha de rede ao consultar API Brawl Stars: ${errMsg}`;
+    const nextAction = egressProxyConfigured
+      ? 'Verifique se o serviço de proxy definido em BRAWL_STARS_API_BASE_URL está online e acessível a partir do Render.'
+      : 'Verifique a conectividade de saída do Render com https://api.brawlstars.com/v1 e tente novamente.';
     if (db) {
-      await db.doc('systemSettings/global').set(
-        {
-          brawlApiConfigured: false,
-          cloudFunctionsConfigured: false,
-          updatedAt: FieldValue.serverTimestamp(),
-        },
-        { merge: true }
-      );
+      const now = FieldValue.serverTimestamp();
+      await Promise.all([
+        db.doc('systemSettings/global').set(
+          {
+            brawlApiConfigured: false,
+            cloudFunctionsConfigured: false,
+            updatedAt: now,
+          },
+          { merge: true }
+        ),
+        db.doc(JOB_DOC_PATH).set(
+          {
+            lastRunAt: Timestamp.fromMillis(nowMs),
+            lastRunAtMs: nowMs,
+            lastStatus: 'temporary_unavailable',
+            lastDiagnosticCategory: 'temporary_unavailable',
+            lastAuthFailureKind: null,
+            lastHttpStatus: null,
+            lastError: fullError,
+            updatedAt: now,
+          },
+          { merge: true }
+        ),
+      ]);
     }
     return {
       ok: false,
       brawlApiConfigured: false,
+      diagnosticCategory: 'temporary_unavailable',
+      authFailureKind: null,
+      nextAction,
       httpStatus: null,
-      error: `Falha de rede ao consultar API Brawl Stars: ${errMsg}`,
+      error: fullError,
       egressProxyConfigured,
     };
   }
@@ -1314,8 +1620,9 @@ export async function syncBrawlStarsStats(
   }
 
   const startedAtMs = Date.now();
-  const token = (deps?.token ?? process.env.BRAWL_STARS_API_TOKEN ?? '').trim();
+  const token = normalizeBrawlToken(deps?.token ?? process.env.BRAWL_STARS_API_TOKEN ?? '');
   const apiBaseUrl = resolveApiBaseUrl(deps?.apiBaseUrl);
+  const egressProxyConfigured = apiBaseUrl !== 'https://api.brawlstars.com/v1';
   const fetchImpl = deps?.fetchImpl || fetch;
   const sleepImpl = deps?.sleepImpl || defaultSleep;
   const nowMs = deps?.nowMs ? deps.nowMs() : Date.now();
@@ -1344,7 +1651,10 @@ export async function syncBrawlStarsStats(
         {
           running: false,
           lastRunAt: Timestamp.fromMillis(nowMs),
+          lastRunAtMs: nowMs,
           lastStatus: 'pending_config',
+          lastDiagnosticCategory: 'missing_config',
+          lastAuthFailureKind: null,
           lastHttpStatus: null,
           lastError: 'BRAWL_STARS_API_TOKEN não configurado no ambiente do backend.',
           updatedAt: now,
@@ -1358,6 +1668,8 @@ export async function syncBrawlStarsStats(
       skipped: true,
       reason: 'missing_token',
       brawlApiConfigured: false,
+      diagnosticCategory: 'missing_config',
+      authFailureKind: null,
       error: 'BRAWL_STARS_API_TOKEN não configurado no ambiente do backend.',
       syncedCount: 0,
       errorCount: 0,
@@ -1419,6 +1731,8 @@ export async function syncBrawlStarsStats(
   let duplicateBattlesCount = 0;
   let lastHttpStatus: number | null = null;
   let lastError: string | null = null;
+  let lastAuthFailureKind: BrawlAuthFailureKind = null;
+  let lastFailureCategory: BrawlDiagnosticCategory | null = null;
   let fatalAuthOrIpBlocked = false;
   let verifiedByRealApi = false;
 
@@ -1460,7 +1774,14 @@ export async function syncBrawlStarsStats(
         if (!res.ok) {
           errorCount += 1;
           const errText = await res.text().catch(() => '');
-          lastError = classifySupercellFailure(res.status, errText);
+          const classified = classifySupercellFailureDetailed(
+            res.status,
+            errText,
+            egressProxyConfigured
+          );
+          lastError = classified.message;
+          lastFailureCategory = classified.category;
+          lastAuthFailureKind = classified.authFailureKind;
 
           await db.doc(`playerStats/${userDoc.id}`).set(
             {
@@ -1551,15 +1872,25 @@ export async function syncBrawlStarsStats(
       ? false
       : verifiedByRealApi
         ? true
-        : Boolean(settingsSnap.data()?.brawlApiConfigured) && !noApprovedTagsYet;
+        : Boolean(settingsSnap.data()?.brawlApiConfigured) && !noApprovedTagsYet && errorCount === 0;
 
     const finalStatus = fatalAuthOrIpBlocked
       ? 'auth_or_ip_blocked'
       : noApprovedTagsYet
         ? 'no_approved_tags'
         : errorCount > 0 && syncedCount === 0
-          ? 'error'
+          ? lastFailureCategory === 'tag_not_found'
+            ? 'tag_not_found'
+            : 'error'
           : 'ok';
+
+    const diagnosticCategory: BrawlDiagnosticCategory = fatalAuthOrIpBlocked
+      ? 'auth_rejected'
+      : verifiedByRealApi
+        ? 'operational'
+        : noApprovedTagsYet
+          ? 'awaiting_verification'
+          : lastFailureCategory || 'temporary_unavailable';
 
     if (noApprovedTagsYet && !lastError) {
       lastError =
@@ -1585,6 +1916,8 @@ export async function syncBrawlStarsStats(
           lastRunAtMs: nowMs,
           ...(verifiedByRealApi ? { lastSuccessAt: finishedAt } : {}),
           lastStatus: finalStatus,
+          lastDiagnosticCategory: diagnosticCategory,
+          lastAuthFailureKind: fatalAuthOrIpBlocked ? lastAuthFailureKind : null,
           lastHttpStatus,
           lastError,
           lastSuccessCount: syncedCount,
@@ -1617,6 +1950,8 @@ export async function syncBrawlStarsStats(
     return {
       ok: !fatalAuthOrIpBlocked && (syncedCount > 0 || noApprovedTagsYet),
       brawlApiConfigured,
+      diagnosticCategory,
+      authFailureKind: fatalAuthOrIpBlocked ? lastAuthFailureKind : null,
       httpStatus: lastHttpStatus,
       error: lastError,
       syncedCount,

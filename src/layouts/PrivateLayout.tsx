@@ -28,6 +28,7 @@ import {
   resolveActiveNavItem,
   type NavIconKey,
 } from '../lib/panelNavigation';
+import { resolveProfileAvatarUrl } from '../lib/profileMedia';
 
 const NAV_ICONS: Record<NavIconKey, React.ComponentType<{ className?: string }>> = {
   dashboard: LayoutDashboard,
@@ -266,18 +267,21 @@ export function PrivateLayout() {
               to="/painel/perfil"
               className="flex items-center gap-2.5 pl-2 pr-2.5 sm:pr-3 min-h-[40px] rounded-md bg-[#15151A] border border-white/10 hover:border-white/20 transition-colors"
             >
-              {publicProfile?.avatarUrl ? (
-                <img
-                  src={publicProfile.avatarUrl}
-                  alt={displayName}
-                  referrerPolicy="no-referrer"
-                  className="w-7 h-7 rounded object-cover shrink-0"
-                />
-              ) : (
-                <div className="w-7 h-7 rounded bg-[#202027] flex items-center justify-center text-xs font-bold text-white shrink-0">
-                  {displayName.slice(0, 1).toUpperCase()}
-                </div>
-              )}
+              {(() => {
+                const managedAvatar = resolveProfileAvatarUrl(publicProfile?.avatarUrl);
+                return managedAvatar ? (
+                  <img
+                    src={managedAvatar}
+                    alt={displayName}
+                    referrerPolicy="no-referrer"
+                    className="w-7 h-7 rounded object-cover shrink-0"
+                  />
+                ) : (
+                  <div className="w-7 h-7 rounded bg-[#202027] flex items-center justify-center text-xs font-bold text-white shrink-0">
+                    {displayName.slice(0, 1).toUpperCase()}
+                  </div>
+                );
+              })()}
               <div className="hidden sm:block text-left leading-tight">
                 <p className="text-xs font-semibold text-white max-w-[130px] truncate">
                   {displayName}

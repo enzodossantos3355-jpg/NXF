@@ -14,9 +14,7 @@ import {
   formatPlayerCode,
   isValidId,
   normalizePlayerCode,
-  ROLE_LABELS,
   VALID_ROLES,
-  type ServerAdminGrant,
   type ServerUserPrivate,
   type UserRole,
 } from './permissions.ts';
@@ -53,6 +51,7 @@ import {
 } from './mediaService.ts';
 import { authenticateProfileByPassword } from './profileAuthService.ts';
 import { endTeamMembership, upsertTeamMembership } from './rosterService.ts';
+import { assignUserRole, updatePrimaryAdminRole } from './adminGovernanceService.ts';
 
 function timingSafeSecretEquals(provided: string, expected: string): boolean {
   const a = Buffer.from(provided, 'utf8');
@@ -412,117 +411,33 @@ export function createApiRouter() {
         delegatedPermissions?: string[];
       };
 
-      if (!role || !VALID_ROLES.has(role) || role === 'primary_admin') {
-        res.status(400).json({
-          ok: false,
-          error: 'Informe um cargo válido (player, coach, manager ou delegated_admin).',
-        });
-        return;
-      }
-
-      if (role === 'delegated_admin' && !req.authContext!.capabilities.isPrimaryAdmin) {
-        res.status(403).json({
-          ok: false,
-          error: 'Apenas o Administrador Principal pode conceder Administrador Delegado.',
-        });
-        return;
-      }
-
       const { auth, db } = getAdminServices();
       if (!auth || !db) {
         res.status(503).json({ ok: false, error: 'Firebase Admin SDK indisponível.' });
         return;
       }
 
-      const userRef = db.doc(`users/${targetUid}`);
-      const userSnap = await userRef.get();
-      if (!userSnap.exists) {
-        res.status(404).json({ ok: false, error: 'Usuário não encontrado.' });
+      const result = await assignUserRole(
+        db,
+        auth,
+        {
+          uid: req.authContext!.uid,
+          displayName: req.authContext!.userDoc?.displayName || req.authContext!.uid,
+          capabilities: req.authContext!.capabilities,
+        },
+        {
+          targetUid,
+          role: role as UserRole,
+          delegatedPermissions,
+        }
+      );
+
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, error: result.error });
         return;
       }
 
-      const targetUser = userSnap.data() as ServerUserPrivate;
-      const nextRoles: UserRole[] =
-        role === 'candidate'
-          ? ['candidate']
-          : Array.from(
-              new Set([
-                ...(Array.isArray(targetUser.roles)
-                  ? targetUser.roles.filter((r) => r !== 'candidate')
-                  : []),
-                role,
-              ])
-            );
-
-      const cleanPerms = Array.isArray(delegatedPermissions)
-        ? delegatedPermissions.filter((p) => typeof p === 'string').slice(0, 20)
-        : targetUser.delegatedPermissions || [];
-
-      const now = FieldValue.serverTimestamp();
-      const batch = db.batch();
-
-      batch.update(userRef, {
-        roles: nextRoles,
-        delegatedPermissions: cleanPerms,
-        updatedAt: now,
-      });
-
-      if (role === 'delegated_admin') {
-        batch.set(
-          db.doc(`admins/${targetUid}`),
-          {
-            uid: targetUid,
-            role: 'delegated_admin',
-            permissions: cleanPerms.length > 0 ? cleanPerms : ['users.read', 'teams.manage', 'recruitment.manage'],
-            active: true,
-            grantedBy: req.authContext!.uid,
-            createdAt: now,
-            updatedAt: now,
-          },
-          { merge: true }
-        );
-      }
-
-      if (role !== 'candidate') {
-        batch.set(
-          db.doc(`publicProfiles/${targetUid}`),
-          {
-            uid: targetUid,
-            nickname: targetUser.displayName,
-            publicRole: ROLE_LABELS[role],
-            layout: 'classic',
-            teamIds: targetUser.teamIds || [],
-            isActiveMember: true,
-            showInEntrySelector: true,
-            moderationStatus: 'approved',
-            createdAt: now,
-            updatedAt: now,
-          },
-          { merge: true }
-        );
-      }
-
-      batch.set(db.collection('auditLogs').doc(), {
-        actorUid: req.authContext!.uid,
-        actorLabel: req.authContext!.userDoc?.displayName || req.authContext!.uid,
-        action: 'ASSIGN_ROLE',
-        entityType: 'users',
-        entityId: targetUid,
-        summary: `Cargo ${role} atribuído a ${targetUser.displayName}.`,
-        createdAt: now,
-      });
-
-      await batch.commit();
-
-      const hasPrimary = nextRoles.includes('primary_admin');
-      const hasCms = hasPrimary || cleanPerms.includes('cms.manage');
-      await auth.setCustomUserClaims(targetUid, {
-        primaryAdmin: hasPrimary,
-        cms: hasCms,
-        roles: nextRoles,
-      });
-
-      res.json({ ok: true, roles: nextRoles });
+      res.json({ ok: true, roles: result.roles });
     }
   );
 
@@ -549,147 +464,26 @@ export function createApiRouter() {
         return;
       }
 
-      try {
-        let updatedRoles: UserRole[] = [];
-        let targetDisplayName = targetUid;
-
-        await db.runTransaction(async (tx) => {
-          const activePrimariesSnap = await tx.get(
-            db.collection('admins').where('role', '==', 'primary_admin').where('active', '==', true)
-          );
-          const activePrimaryCount = activePrimariesSnap.size;
-
-          const userRef = db.doc(`users/${targetUid}`);
-          const userSnap = await tx.get(userRef);
-          if (!userSnap.exists) {
-            throw new Error('NOT_FOUND:Usuário não encontrado.');
-          }
-          const targetUser = userSnap.data() as ServerUserPrivate;
-          targetDisplayName = targetUser.displayName || targetUid;
-
-          const targetAdminRef = db.doc(`admins/${targetUid}`);
-          const targetAdminSnap = await tx.get(targetAdminRef);
-          const isCurrentlyActivePrimary =
-            targetAdminSnap.exists &&
-            (targetAdminSnap.data() as ServerAdminGrant).role === 'primary_admin' &&
-            (targetAdminSnap.data() as ServerAdminGrant).active === true;
-
-          if (action === 'revoke') {
-            if (isCurrentlyActivePrimary && activePrimaryCount <= 1) {
-              throw new Error(
-                'LAST_PRIMARY:Bloqueado: não é permitido remover o último Administrador Principal ativo.'
-              );
-            }
-          }
-
-          const now = FieldValue.serverTimestamp();
-          if (action === 'promote') {
-            updatedRoles = Array.from(
-              new Set([
-                ...(Array.isArray(targetUser.roles)
-                  ? targetUser.roles.filter((r) => r !== 'candidate')
-                  : []),
-                'primary_admin',
-              ])
-            );
-            tx.set(
-              targetAdminRef,
-              {
-                uid: targetUid,
-                role: 'primary_admin',
-                permissions: ['*'],
-                active: true,
-                grantedBy: req.authContext!.uid,
-                createdAt: targetAdminSnap.exists ? targetAdminSnap.data()?.createdAt || now : now,
-                updatedAt: now,
-              },
-              { merge: true }
-            );
-            tx.update(userRef, { roles: updatedRoles, updatedAt: now });
-            tx.set(
-              db.doc(`publicProfiles/${targetUid}`),
-              {
-                uid: targetUid,
-                nickname: targetDisplayName,
-                publicRole: ROLE_LABELS.primary_admin,
-                layout: 'classic',
-                isActiveMember: true,
-                showInEntrySelector: true,
-                moderationStatus: 'approved',
-                createdAt: now,
-                updatedAt: now,
-              },
-              { merge: true }
-            );
-          } else {
-            updatedRoles = (Array.isArray(targetUser.roles) ? targetUser.roles : []).filter(
-              (r) => r !== 'primary_admin'
-            );
-            if (updatedRoles.length === 0) {
-              updatedRoles = ['candidate'];
-            }
-            tx.set(
-              targetAdminRef,
-              {
-                active: false,
-                updatedAt: now,
-              },
-              { merge: true }
-            );
-            tx.update(userRef, { roles: updatedRoles, updatedAt: now });
-          }
-
-          const nextCount =
-            action === 'promote'
-              ? isCurrentlyActivePrimary
-                ? activePrimaryCount
-                : activePrimaryCount + 1
-              : Math.max(1, activePrimaryCount - (isCurrentlyActivePrimary ? 1 : 0));
-
-          tx.set(
-            db.doc('systemSettings/global'),
-            {
-              primaryAdminCount: nextCount,
-              updatedBy: req.authContext!.uid,
-              updatedAt: now,
-            },
-            { merge: true }
-          );
-
-          tx.set(db.collection('auditLogs').doc(), {
-            actorUid: req.authContext!.uid,
-            actorLabel: req.authContext!.userDoc?.displayName || req.authContext!.uid,
-            action: action === 'promote' ? 'PROMOTE_PRIMARY_ADMIN' : 'REVOKE_PRIMARY_ADMIN',
-            entityType: 'admins',
-            entityId: targetUid,
-            summary: `${action === 'promote' ? 'Promoção' : 'Revogação'} de Administrador Principal para ${targetDisplayName}.`,
-            createdAt: now,
-          });
-        });
-
-        const hasPrimary = updatedRoles.includes('primary_admin');
-        await auth.setCustomUserClaims(targetUid, {
-          primaryAdmin: hasPrimary,
-          cms: hasPrimary,
-          roles: updatedRoles,
-        });
-        if (action === 'revoke') {
-          await auth.revokeRefreshTokens(targetUid);
+      const result = await updatePrimaryAdminRole(
+        db,
+        auth,
+        {
+          uid: req.authContext!.uid,
+          displayName: req.authContext!.userDoc?.displayName || req.authContext!.uid,
+          capabilities: req.authContext!.capabilities,
+        },
+        {
+          targetUid,
+          action,
         }
+      );
 
-        res.json({ ok: true, roles: updatedRoles });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.startsWith('LAST_PRIMARY:')) {
-          res.status(409).json({ ok: false, error: msg.slice('LAST_PRIMARY:'.length) });
-          return;
-        }
-        if (msg.startsWith('NOT_FOUND:')) {
-          res.status(404).json({ ok: false, error: msg.slice('NOT_FOUND:'.length) });
-          return;
-        }
-        res.status(500).json({ ok: false, error: msg });
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, error: result.error, code: result.code });
+        return;
       }
+
+      res.json({ ok: true, roles: result.roles, activePrimaryCount: result.activePrimaryCount });
     }
   );
 
@@ -1427,7 +1221,7 @@ export function createApiRouter() {
   router.get(
     '/match-tracker/status',
     requireAuth,
-    requireCapability((c) => c.canManageCompetitive || c.isAnyAdmin),
+    requireCapability((c) => c.canManageCompetitive),
     async (_req: AuthenticatedRequest, res: Response) => {
       const { db } = getAdminServices();
       if (!db) {
@@ -1442,7 +1236,7 @@ export function createApiRouter() {
   router.post(
     '/match-tracker/run',
     requireAuth,
-    requireCapability((c) => c.canManageCompetitive || c.isAnyAdmin),
+    requireCapability((c) => c.canManageCompetitive),
     async (req: AuthenticatedRequest, res: Response) => {
       const result = await runMatchTrackerCycle({
         force: true,
@@ -1455,7 +1249,7 @@ export function createApiRouter() {
   router.post(
     '/match-tracker/candidates/:id/resolve',
     requireAuth,
-    requireCapability((c) => c.canManageCompetitive || c.isAnyAdmin),
+    requireCapability((c) => c.canManageCompetitive),
     async (req: AuthenticatedRequest, res: Response) => {
       const { db } = getAdminServices();
       if (!db) {
