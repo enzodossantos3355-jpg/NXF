@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ExternalLink, KeyRound, Save, Trash2, Upload } from 'lucide-react';
 import { doc, serverTimestamp, updateDoc } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { db } from '../../lib/firebase';
 import { apiFetch, compressImageToDataUrl } from '../../lib/apiClient';
 import {
   extractManagedMediaId,
@@ -94,9 +94,13 @@ export function ProfileSettingsPage() {
       });
       setAvatarUrl(res.url);
       setHadLegacyExternalAvatar(false);
-      setStatusMsg(
-        'Foto de perfil otimizada e enviada com segurança. Clique em "Salvar alterações" para aplicar.'
-      );
+      if (publicProfile) {
+        await updateDoc(doc(db, 'publicProfiles', firebaseUser.uid), {
+          avatarUrl: res.url.slice(0, BLUEPRINT_LIMITS.URL_MAX),
+          updatedAt: serverTimestamp(),
+        });
+      }
+      setStatusMsg('Foto de perfil otimizada e salva com sucesso.');
     } catch (err) {
       setErrorMsg(
         err instanceof Error
@@ -109,15 +113,30 @@ export function ProfileSettingsPage() {
   };
 
   const handleRemoveAvatar = async () => {
+    if (!firebaseUser) return;
     setErrorMsg('');
     setStatusMsg('');
-    const mediaId = extractManagedMediaId(avatarUrl);
-    if (mediaId) {
-      await apiFetch(`/api/media/${mediaId}`, { method: 'DELETE' }).catch(() => undefined);
+    setUploadingAvatar(true);
+    try {
+      const mediaId = extractManagedMediaId(avatarUrl);
+      if (mediaId) {
+        await apiFetch(`/api/media/${mediaId}`, { method: 'DELETE' }).catch(() => undefined);
+      }
+      if (publicProfile) {
+        await updateDoc(doc(db, 'publicProfiles', firebaseUser.uid), {
+          avatarUrl: '',
+          updatedAt: serverTimestamp(),
+        });
+      }
+      setAvatarUrl('');
+      setHadLegacyExternalAvatar(false);
+      setStatusMsg('Foto de perfil removida. O avatar padrão está ativo.');
+    } catch (err) {
+      console.error('Erro ao remover foto de perfil:', err);
+      setErrorMsg('Não foi possível remover a foto de perfil.');
+    } finally {
+      setUploadingAvatar(false);
     }
-    setAvatarUrl('');
-    setHadLegacyExternalAvatar(false);
-    setStatusMsg('Foto de perfil removida. Clique em "Salvar alterações" para confirmar.');
   };
 
   const handleSave = async (e: React.FormEvent) => {
@@ -138,8 +157,9 @@ export function ProfileSettingsPage() {
         fullName: cleanFullName,
         displayName: cleanName,
         brawlTag: cleanTag,
-        brawlTagStatus:
-          cleanTag && cleanTag !== userDoc?.brawlTag
+        brawlTagStatus: !cleanTag
+          ? 'none'
+          : cleanTag !== userDoc?.brawlTag
             ? 'pending'
             : userDoc?.brawlTagStatus || 'none',
         updatedAt: serverTimestamp(),
@@ -162,7 +182,12 @@ export function ProfileSettingsPage() {
 
       setStatusMsg('Configurações salvas com sucesso.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${firebaseUser.uid}`);
+      console.error('Erro ao salvar perfil:', err);
+      setErrorMsg(
+        err instanceof Error
+          ? `Não foi possível salvar as configurações: ${err.message}`
+          : 'Não foi possível salvar as configurações do perfil.'
+      );
     } finally {
       setSaving(false);
     }

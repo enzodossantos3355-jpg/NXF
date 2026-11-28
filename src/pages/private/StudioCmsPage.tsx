@@ -11,7 +11,7 @@ import {
   setDoc,
   Timestamp,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { db } from '../../lib/firebase';
 import { apiFetch, compressImageToDataUrl } from '../../lib/apiClient';
 import { useAuth } from '../../context/AuthContext';
 import { useSiteContent } from '../../context/SiteContext';
@@ -149,8 +149,8 @@ export function StudioCmsPage() {
       });
       setFeedback(`Portal publicado (versão ${(siteContent.version || 0) + 1}).`);
     } catch (err) {
+      console.error('Erro ao publicar portal:', err);
       setErrorMsg('Não foi possível publicar as alterações do portal.');
-      handleFirestoreError(err, OperationType.WRITE, 'siteContent/public');
     }
   };
 
@@ -194,8 +194,8 @@ export function StudioCmsPage() {
           : 'Matéria salva com sucesso.'
       );
     } catch (err) {
+      console.error('Erro ao salvar matéria:', err);
       setErrorMsg('Não foi possível salvar a matéria.');
-      handleFirestoreError(err, OperationType.CREATE, 'news');
     }
   };
 
@@ -231,8 +231,8 @@ export function StudioCmsPage() {
       setShowNewSponsorForm(false);
       setFeedback('Patrocinador cadastrado.');
     } catch (err) {
+      console.error('Erro ao cadastrar patrocinador:', err);
       setErrorMsg('Não foi possível cadastrar patrocinador.');
-      handleFirestoreError(err, OperationType.CREATE, 'sponsors');
     }
   };
 

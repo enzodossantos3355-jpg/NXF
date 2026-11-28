@@ -23,7 +23,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { db } from '../../lib/firebase';
 import { useAuth } from '../../context/AuthContext';
 import { formatFirestoreDate } from '../../lib/permissions';
 import {
@@ -281,8 +281,8 @@ export function RecruitmentAdminPage() {
       setVTitle('');
       setVReqs('');
     } catch (err) {
+      console.error('Erro ao salvar vaga:', err);
       setErrorMsg('Não foi possível salvar a vaga.');
-      handleFirestoreError(err, OperationType.WRITE, 'vacancies');
     } finally {
       setSavingVacancy(false);
     }
@@ -303,8 +303,8 @@ export function RecruitmentAdminPage() {
           : `Vaga "${v.title}" encerrada para novas candidaturas.`
       );
     } catch (err) {
+      console.error('Erro ao alterar status da vaga:', err);
       setErrorMsg('Não foi possível alterar o status da vaga.');
-      handleFirestoreError(err, OperationType.UPDATE, `vacancies/${v.id}`);
     }
   };
 
@@ -328,8 +328,8 @@ export function RecruitmentAdminPage() {
       await persistInternalNote(app, text);
       setFeedback(`Nota interna privada salva para ${app.applicantName}.`);
     } catch (err) {
+      console.error('Erro ao salvar nota interna:', err);
       setErrorMsg('Não foi possível salvar a nota interna.');
-      handleFirestoreError(err, OperationType.WRITE, `applicationNotes/${app.id}`);
     } finally {
       setSavingNoteId(null);
     }
@@ -349,8 +349,8 @@ export function RecruitmentAdminPage() {
         `Candidatura de ${app.applicantName} movida para ${STAGE_LABEL_MAP[nextStage]}.`
       );
     } catch (err) {
+      console.error('Erro ao mover candidatura:', err);
       setErrorMsg('Não foi possível mover a candidatura de etapa.');
-      handleFirestoreError(err, OperationType.UPDATE, `applications/${app.id}`);
     }
   };
 

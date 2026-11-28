@@ -28,7 +28,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType, testConnection } from '../../lib/firebase';
+import { db, testConnection } from '../../lib/firebase';
 import { apiFetch } from '../../lib/apiClient';
 import { useAuth } from '../../context/AuthContext';
 import { formatFirestoreDate, ROLE_LABELS } from '../../lib/permissions';
@@ -406,7 +406,8 @@ export function SystemAdminPage() {
       setTicketDesc('');
       setFeedback('Ticket técnico aberto com sucesso.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'supportTickets');
+      console.error('Erro ao abrir ticket técnico:', err);
+      setErrorMsg('Não foi possível abrir o ticket técnico.');
     }
   };
 
@@ -608,7 +609,7 @@ export function SystemAdminPage() {
                               <option value="player">Jogador</option>
                               <option value="coach">Técnico</option>
                               <option value="manager">Gerente</option>
-                              {capabilities.isPrimaryAdmin && (
+                              {capabilities.isPrimaryAdmin && !isPrim && (
                                 <option value="delegated_admin">Admin Delegado</option>
                               )}
                             </select>

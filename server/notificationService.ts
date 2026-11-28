@@ -235,24 +235,39 @@ export async function dispatchNotifications(
   const dispatchId = `nd_${crypto.createHash('sha256').update(canonicalPayload).digest('hex').slice(0, 24)}`;
 
   const dedupRef = db.doc(`notificationDispatches/${dispatchId}`);
-  const alreadyDispatched = await db.runTransaction(async (tx) => {
+  const IN_PROGRESS_STALE_MS = 30_000;
+  const dedupCheck = await db.runTransaction(async (tx) => {
     const snap = await tx.get(dedupRef);
     if (snap.exists) {
-      return true;
+      const data = snap.data() || {};
+      const status = String(data.status || 'completed');
+      const updatedAtMs = Number(data.updatedAtMs || data.createdAtMs || 0);
+      if (status === 'completed') {
+        return { skip: true as const, reason: 'completed' as const };
+      }
+      if (status === 'in_progress' && nowMs - updatedAtMs < IN_PROGRESS_STALE_MS) {
+        return { skip: true as const, reason: 'in_progress' as const };
+      }
     }
-    tx.set(dedupRef, {
-      dispatchId,
-      actorUid: actor.uid,
-      title,
-      category,
-      recipientCount: authorizedUids.length,
-      createdAt: FieldValue.serverTimestamp(),
-      createdAtMs: nowMs,
-    });
-    return false;
+    tx.set(
+      dedupRef,
+      {
+        dispatchId,
+        actorUid: actor.uid,
+        title,
+        category,
+        recipientCount: authorizedUids.length,
+        status: 'in_progress',
+        createdAt: FieldValue.serverTimestamp(),
+        createdAtMs: nowMs,
+        updatedAtMs: nowMs,
+      },
+      { merge: true }
+    );
+    return { skip: false as const };
   });
 
-  if (alreadyDispatched) {
+  if (dedupCheck.skip) {
     return {
       ok: true,
       status: 200,
@@ -289,7 +304,42 @@ export async function dispatchNotifications(
     createdAt: now,
   });
 
-  await batch.commit();
+  batch.set(
+    dedupRef,
+    {
+      status: 'completed',
+      completedAt: now,
+      updatedAtMs: Date.now(),
+    },
+    { merge: true }
+  );
+
+  try {
+    await batch.commit();
+  } catch (err) {
+    await dedupRef
+      .set(
+        {
+          status: 'failed',
+          failedAtMs: Date.now(),
+          updatedAtMs: Date.now(),
+          lastError: err instanceof Error ? err.message.slice(0, 200) : 'batch_commit_failed',
+        },
+        { merge: true }
+      )
+      .catch(() => undefined);
+
+    return {
+      ok: false,
+      status: 500,
+      error: 'Falha temporária ao gravar avisos. Tente enviar novamente.',
+      dispatchId,
+      sentCount: 0,
+      duplicateSkippedCount: 0,
+      blockedCount: blockedUids.length,
+      blockedUids: blockedUids.length > 0 ? blockedUids : undefined,
+    };
+  }
 
   return {
     ok: true,

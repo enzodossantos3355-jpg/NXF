@@ -68,6 +68,44 @@ export function PrivateLayout() {
     [visibleGroups, location.pathname]
   );
 
+  const mobileShortcuts = useMemo(() => {
+    const flat = visibleGroups.flatMap((g) => g.items);
+    const shortLabels: Record<string, string> = {
+      '/painel': 'Início',
+      '/painel/organizacao': 'Equipes',
+      '/painel/competitivo': 'Jogos',
+      '/painel/treinos': 'Treinos',
+      '/painel/recrutamento': 'Vagas',
+      '/painel/notificacoes': 'Avisos',
+      '/painel/perfil': 'Perfil',
+      '/painel/studio': 'Studio',
+      '/painel/system': 'Sistema',
+    };
+    const priorityOrder = [
+      '/painel',
+      '/painel/organizacao',
+      '/painel/competitivo',
+      '/painel/treinos',
+      '/painel/recrutamento',
+      '/painel/notificacoes',
+      '/painel/perfil',
+      '/painel/studio',
+      '/painel/system',
+    ];
+    const picked: typeof flat = [];
+    for (const route of priorityOrder) {
+      const found = flat.find((item) => item.to === route);
+      if (found && !picked.some((p) => p.to === found.to)) {
+        picked.push(found);
+      }
+      if (picked.length === 4) break;
+    }
+    return picked.map((item) => ({
+      ...item,
+      shortLabel: shortLabels[item.to] || item.label.split(' ')[0],
+    }));
+  }, [visibleGroups]);
+
   const canUseSystemSearch = capabilities.canAccessSystem || capabilities.isAnyAdmin;
 
   useEffect(() => {
@@ -299,60 +337,33 @@ export function PrivateLayout() {
         </main>
       </div>
 
-      {/* Mobile Bottom Navigation (<= 15% viewport height) */}
+      {/* Mobile Bottom Navigation (<= 15% viewport height, role-aware) */}
       <nav
         aria-label="Ações principais do painel"
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-[#15151A] border-t border-white/10 grid grid-cols-5 items-center"
+        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-[#15151A] border-t border-white/10 flex items-center"
       >
-        <NavLink
-          to="/painel"
-          end
-          className={({ isActive }) =>
-            `flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[11px] transition-colors ${
-              isActive ? 'text-[#EF3340] font-semibold' : 'text-[#A1A1AA]'
-            }`
-          }
-        >
-          <LayoutDashboard className="w-4 h-4" />
-          <span>Início</span>
-        </NavLink>
-        <NavLink
-          to="/painel/organizacao"
-          className={({ isActive }) =>
-            `flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[11px] transition-colors ${
-              isActive ? 'text-[#EF3340] font-semibold' : 'text-[#A1A1AA]'
-            }`
-          }
-        >
-          <Users className="w-4 h-4" />
-          <span>Equipes</span>
-        </NavLink>
-        <NavLink
-          to="/painel/competitivo"
-          className={({ isActive }) =>
-            `flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[11px] transition-colors ${
-              isActive ? 'text-[#EF3340] font-semibold' : 'text-[#A1A1AA]'
-            }`
-          }
-        >
-          <Trophy className="w-4 h-4" />
-          <span>Jogos</span>
-        </NavLink>
-        <NavLink
-          to="/painel/recrutamento"
-          className={({ isActive }) =>
-            `flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[11px] transition-colors ${
-              isActive ? 'text-[#EF3340] font-semibold' : 'text-[#A1A1AA]'
-            }`
-          }
-        >
-          <UserCheck className="w-4 h-4" />
-          <span>Vagas</span>
-        </NavLink>
+        {mobileShortcuts.map((item) => {
+          const Icon = NAV_ICONS[item.icon];
+          return (
+            <NavLink
+              key={item.to}
+              to={item.to}
+              end={item.end}
+              className={({ isActive }) =>
+                `flex-1 flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[11px] transition-colors ${
+                  isActive ? 'text-[#EF3340] font-semibold' : 'text-[#A1A1AA]'
+                }`
+              }
+            >
+              <Icon className="w-4 h-4" />
+              <span className="truncate max-w-full px-1">{item.shortLabel}</span>
+            </NavLink>
+          );
+        })}
         <button
           type="button"
           onClick={() => setMobileMenuOpen(true)}
-          className={`flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[11px] transition-colors ${
+          className={`flex-1 flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[11px] transition-colors ${
             mobileMenuOpen ? 'text-[#EF3340] font-semibold' : 'text-[#A1A1AA]'
           }`}
           aria-label="Abrir todos os módulos"

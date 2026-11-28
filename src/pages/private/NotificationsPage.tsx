@@ -11,7 +11,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { db } from '../../lib/firebase';
 import { apiFetch } from '../../lib/apiClient';
 import { useAuth } from '../../context/AuthContext';
 import { formatFirestoreDate, ROLE_LABELS } from '../../lib/permissions';
@@ -147,6 +147,12 @@ export function NotificationsPage() {
     [recipientsState]
   );
 
+  const eligibleTeams = useMemo(() => {
+    const eligibleTeamIds = new Set<string>();
+    allEligible.forEach((rec) => rec.teamIds.forEach((tid) => eligibleTeamIds.add(tid)));
+    return teams.filter((t) => eligibleTeamIds.has(t.id));
+  }, [allEligible, teams]);
+
   const hasActiveFilter = Boolean(recipientSearch.trim()) || teamFilter !== 'all';
 
   const filteredRecipients = useMemo(() => {
@@ -238,7 +244,8 @@ export function NotificationsPage() {
           : 'Notificações Push desativadas.'
       );
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `notificationPreferences/${firebaseUser.uid}`);
+      console.error('Erro ao atualizar preferência de push:', err);
+      setErrorMsg('Não foi possível salvar a preferência de notificações Push.');
     }
   };
 
@@ -247,7 +254,8 @@ export function NotificationsPage() {
     try {
       await updateDoc(doc(db, 'notifications', item.id), { read: true });
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `notifications/${item.id}`);
+      console.error('Erro ao marcar notificação como lida:', err);
+      setErrorMsg('Não foi possível marcar o aviso como lido.');
     }
   };
 
@@ -458,7 +466,7 @@ export function NotificationsPage() {
                     className="min-h-[40px] bg-[#0D0D10] border border-white/10 rounded-md px-3 text-xs text-white"
                   >
                     <option value="all">Todas as equipes elegíveis</option>
-                    {teams.map((t) => (
+                    {eligibleTeams.map((t) => (
                       <option key={t.id} value={t.id}>
                         {t.name}
                       </option>
@@ -698,7 +706,9 @@ export function NotificationsPage() {
                     <Send className="w-3.5 h-3.5" />
                     {sending
                       ? 'Enviando...'
-                      : `Confirmar envio para ${selectedRecipientsList.length}`}
+                      : errorMsg
+                        ? `Tentar enviar novamente (${selectedRecipientsList.length})`
+                        : `Confirmar envio para ${selectedRecipientsList.length}`}
                   </button>
                 </div>
               </div>

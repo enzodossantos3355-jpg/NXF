@@ -3009,6 +3009,481 @@ test('Etapa 3 — Pipeline ponta a ponta Brawl Stars: exclui perfis somente admi
   assert.ok(pipeline200.lastSuccessAt);
 });
 
+test('Etapa 4 — Central de Avisos: falha temporária na gravação libera reenvio imediato e entrega apenas aos selecionados sem duplicar', async () => {
+  const { db, store } = createMockFirestore({
+    'users/admin1': {
+      uid: 'admin1',
+      fullName: 'Admin Principal',
+      displayName: 'Admin1',
+      code: '#ADM1',
+      roles: ['primary_admin'],
+      teamIds: [],
+      status: 'active',
+    },
+    'admins/admin1': { uid: 'admin1', role: 'primary_admin', permissions: ['*'], active: true },
+    'users/p1': {
+      uid: 'p1',
+      fullName: 'Jogador Um',
+      displayName: 'Player1',
+      code: '#P1',
+      roles: ['player'],
+      teamIds: ['team-a'],
+      status: 'active',
+    },
+    'users/p2': {
+      uid: 'p2',
+      fullName: 'Jogador Dois',
+      displayName: 'Player2',
+      code: '#P2',
+      roles: ['player'],
+      teamIds: ['team-a'],
+      status: 'active',
+    },
+    'users/p3': {
+      uid: 'p3',
+      fullName: 'Jogador Tres',
+      displayName: 'Player3',
+      code: '#P3',
+      roles: ['player'],
+      teamIds: ['team-b'],
+      status: 'active',
+    },
+  });
+
+  const adminActor = {
+    uid: 'admin1',
+    displayName: 'Admin1',
+    capabilities: resolveServerCapabilities(
+      store.get('users/admin1') as never,
+      store.get('admins/admin1') as never
+    ),
+  };
+
+  // Simula falha transitória no primeiro batch.commit()
+  const originalBatch = db.batch.bind(db);
+  let shouldFailCommit = true;
+  (db as unknown as { batch: () => ReturnType<typeof originalBatch> }).batch = () => {
+    const b = originalBatch();
+    const origCommit = b.commit.bind(b);
+    b.commit = async () => {
+      if (shouldFailCommit) {
+        shouldFailCommit = false;
+        throw new Error('UNAVAILABLE: simulated Firestore write outage');
+      }
+      return origCommit();
+    };
+    return b;
+  };
+
+  const nowMs = 1_765_000_000_000;
+  const payload = {
+    recipientUids: ['p1', 'p2'],
+    title: 'Convocação oficial de treino',
+    body: 'Comparecer 15 minutos antes no canal da equipe Alpha.',
+    category: 'training' as const,
+  };
+
+  // 1ª tentativa falha (HTTP 500) e marca dispatch como failed sem gravar notificações
+  const firstAttempt = await dispatchNotifications(db, adminActor, payload, nowMs);
+  assert.equal(firstAttempt.ok, false);
+  assert.equal(firstAttempt.status, 500);
+  assert.equal(firstAttempt.sentCount, 0);
+  assert.ok(firstAttempt.dispatchId);
+  const failedDedup = store.get(`notificationDispatches/${firstAttempt.dispatchId}`) as {
+    status?: string;
+  };
+  assert.equal(failedDedup?.status, 'failed');
+  assert.equal(
+    Array.from(store.keys()).filter((k) => k.startsWith('notifications/')).length,
+    0
+  );
+
+  // 2ª tentativa (reenvio dentro dos 2 minutos) NÃO é engolida pela deduplicação e entrega somente a p1 e p2
+  const retryAttempt = await dispatchNotifications(db, adminActor, payload, nowMs + 5_000);
+  assert.equal(retryAttempt.ok, true);
+  assert.equal(retryAttempt.status, 201);
+  assert.equal(retryAttempt.sentCount, 2);
+  assert.equal(retryAttempt.duplicateSkippedCount, 0);
+
+  const deliveredNotifs = Array.from(store.entries())
+    .filter(([k]) => k.startsWith('notifications/'))
+    .map(([, v]) => v as { recipientUid: string; title: string });
+  assert.equal(deliveredNotifs.length, 2);
+  assert.deepEqual(
+    new Set(deliveredNotifs.map((n) => n.recipientUid)),
+    new Set(['p1', 'p2'])
+  );
+  assert.equal(deliveredNotifs.some((n) => n.recipientUid === 'p3'), false);
+
+  // 3ª tentativa após conclusão é corretamente deduplicada
+  const dupAttempt = await dispatchNotifications(db, adminActor, payload, nowMs + 10_000);
+  assert.equal(dupAttempt.ok, true);
+  assert.equal(dupAttempt.status, 200);
+  assert.equal(dupAttempt.sentCount, 0);
+  assert.equal(dupAttempt.duplicateSkippedCount, 2);
+  assert.equal(
+    Array.from(store.keys()).filter((k) => k.startsWith('notifications/')).length,
+    2
+  );
+});
+
+test('Etapa 4 — Recrutamento: rejeita Tag vazia/inválida na camada de gravação, aceita pending_verification sem Supercell e rejeita vaga encerrada', async () => {
+  const { db, store } = createMockFirestore({
+    'vacancies/vac-open': {
+      teamId: 'nxf-alpha',
+      teamName: 'NXF Alpha',
+      title: 'Titular Competitivo (Teste)',
+      status: 'open',
+    },
+    'vacancies/vac-closed': {
+      teamId: 'nxf-alpha',
+      teamName: 'NXF Alpha',
+      title: 'Vaga Encerrada',
+      status: 'closed',
+    },
+  });
+
+  const candActor = { uid: 'cand_e4_1', email: 'candidate@nxf.example' };
+
+  // Tag vazia e formato inválido rejeitados na gravação
+  const emptyTagRes = await submitRecruitmentApplication(
+    db,
+    candActor,
+    {
+      vacancyId: 'vac-open',
+      nick: 'Teste Nick',
+      email: 'teste@nxf.example',
+      brawlTag: '',
+      competitiveExperience: 'Top 500 mensal',
+      trainingAvailability: 'Seg a Sex 20h-22h',
+      motivation: 'Quero disputar torneios oficiais pela NXF.',
+    },
+    { lookupPlayer: async (tag) => lookupBrawlPlayerByTag(tag, { token: 'fake-token' }) }
+  );
+  assert.equal(emptyTagRes.ok, false);
+  assert.equal(emptyTagRes.status, 400);
+
+  const badFormatRes = await submitRecruitmentApplication(
+    db,
+    candActor,
+    {
+      vacancyId: 'vac-open',
+      nick: 'Teste Nick',
+      email: 'teste@nxf.example',
+      brawlTag: '#A1',
+      competitiveExperience: 'Top 500 mensal',
+      trainingAvailability: 'Seg a Sex 20h-22h',
+      motivation: 'Quero disputar torneios oficiais pela NXF.',
+    },
+    { lookupPlayer: async (tag) => lookupBrawlPlayerByTag(tag, { token: 'fake-token' }) }
+  );
+  assert.equal(badFormatRes.ok, false);
+  assert.equal(badFormatRes.status, 400);
+
+  // Vaga encerrada não aceita candidatura
+  const closedVacRes = await submitRecruitmentApplication(
+    db,
+    candActor,
+    {
+      vacancyId: 'vac-closed',
+      nick: 'Teste Nick',
+      email: 'teste@nxf.example',
+      brawlTag: '#2PP8Q9',
+      competitiveExperience: 'Top 500 mensal',
+      trainingAvailability: 'Seg a Sex 20h-22h',
+      motivation: 'Quero disputar torneios oficiais pela NXF.',
+    },
+    { lookupPlayer: async (tag) => lookupBrawlPlayerByTag(tag, { token: '' }) }
+  );
+  assert.equal(closedVacRes.ok, false);
+  assert.equal(closedVacRes.status, 409);
+
+  // Com Supercell retornando 403 Invalid authorization, candidatura com Tag válida entra como pending_verification
+  const pendingRes = await submitRecruitmentApplication(
+    db,
+    candActor,
+    {
+      vacancyId: 'vac-open',
+      nick: 'FuryCandidate',
+      email: 'candidate@nxf.example',
+      brawlTag: '#2PP8Q9',
+      competitiveExperience: 'Campeão regional amador',
+      trainingAvailability: 'Todos os dias 19h às 22h',
+      motivation: 'Evoluir no cenário competitivo organizado.',
+    },
+    {
+      lookupPlayer: async (tag) =>
+        lookupBrawlPlayerByTag(tag, {
+          token: 'invalid-token',
+          fetchImpl: async () =>
+            new globalThis.Response(
+              JSON.stringify({ reason: 'accessDenied', message: 'Invalid authorization' }),
+              { status: 403, headers: { 'content-type': 'application/json' } }
+            ),
+        }),
+    }
+  );
+  assert.equal(pendingRes.ok, true);
+  assert.equal(pendingRes.status, 201);
+  assert.equal(pendingRes.tagVerificationStatus, 'pending_verification');
+  assert.ok(pendingRes.applicationId);
+
+  const savedApp = store.get(`applications/${pendingRes.applicationId}`) as Record<string, unknown>;
+  assert.equal(savedApp.vacancyId, 'vac-open');
+  assert.equal(savedApp.teamId, 'nxf-alpha');
+  assert.equal(savedApp.stage, 'recebida');
+  assert.equal(savedApp.brawlTag, '#2PP8Q9');
+  const savedAnswers = savedApp.answers as Record<string, string>;
+  assert.deepEqual(Object.keys(savedAnswers).slice(0, 6), [
+    'Nick',
+    'E-mail',
+    'ID do jogador (Tag do Brawl Stars)',
+    'Experiência competitiva',
+    'Disponibilidade para treinos',
+    'Por que você quer entrar para a NXF?',
+  ]);
+  assert.equal(savedApp.applicantName, 'FuryCandidate');
+  assert.equal(savedAnswers['E-mail'], 'candidate@nxf.example');
+  assert.equal(savedAnswers.statusVerificacaoTag, 'pending_verification');
+  // Privacidade: nada gravado em coleções públicas
+  assert.equal(
+    Array.from(store.keys()).some((k) => k.startsWith('publicProfiles/')),
+    false
+  );
+});
+
+test('Etapa 4 — Torneios: lockedStages bloqueia alteração mesmo sem match.locked, deduplica battleId e mantém revisão manual sem Supercell', async () => {
+  const { db, store } = createMockFirestore({
+    'tournaments/t-lock': {
+      name: 'Copa Teste NXF',
+      currentStage: 'playoffs',
+      lockedStages: ['groups'],
+    },
+    'matches/m-group-stale': {
+      id: 'm-group-stale',
+      tournamentId: 't-lock',
+      teamId: 'team-a',
+      teamAId: 'team-a',
+      teamBId: 'team-b',
+      teamName: 'NXF Alpha',
+      opponentName: 'NXF Beta',
+      stage: 'groups',
+      format: 'MD3',
+      status: 'live_manual',
+      nxfScore: 1,
+      opponentScore: 0,
+      locked: false, // Mesmo se locked não estiver marcado no doc da partida, lockedStages deve barrar
+    },
+    'matches/m-playoff-open': {
+      id: 'm-playoff-open',
+      tournamentId: 't-lock',
+      teamId: 'team-a',
+      teamAId: 'team-a',
+      teamBId: 'team-b',
+      teamName: 'NXF Alpha',
+      opponentName: 'NXF Beta',
+      stage: 'playoffs',
+      format: 'MD3',
+      status: 'scheduled',
+      nxfScore: 0,
+      opponentScore: 0,
+      locked: false,
+      games: [],
+    },
+  });
+
+  const actor: TournamentActor = { uid: 'admin1', displayName: 'Admin1' };
+
+  // 1. lockedStages bloqueia alteração na fase de grupos encerrada
+  const blockedByStage = await recordTournamentMatchResult(db, actor, {
+    matchId: 'm-group-stale',
+    teamAScore: 2,
+    teamBScore: 0,
+    finalize: true,
+  });
+  assert.equal(blockedByStage.ok, false);
+  if (!blockedByStage.ok) {
+    assert.equal(blockedByStage.status, 409);
+  }
+
+  // 2. Deduplicação de battleId impede placar duplicado ao reprocessar
+  const game1 = await recordTournamentMatchResult(db, actor, {
+    matchId: 'm-playoff-open',
+    game: {
+      winnerSide: 'teamA',
+      mode: 'gemGrab',
+      map: 'Hard Rock Mine',
+      battleId: 'bt_unique_001',
+      source: 'admin_confirmed',
+    },
+  });
+  assert.equal(game1.ok, true);
+  if (game1.ok) assert.equal(game1.teamAScore, 1);
+
+  const dupGame1 = await recordTournamentMatchResult(db, actor, {
+    matchId: 'm-playoff-open',
+    game: {
+      winnerSide: 'teamA',
+      mode: 'gemGrab',
+      map: 'Hard Rock Mine',
+      battleId: 'bt_unique_001',
+      source: 'admin_confirmed',
+    },
+  });
+  assert.equal(dupGame1.ok, true);
+  if (dupGame1.ok) {
+    assert.equal(dupGame1.duplicateBattle, true);
+    assert.equal(dupGame1.teamAScore, 1);
+  }
+
+  // 3. Finalização manual funciona mesmo sem token Supercell configurado
+  const prevToken = process.env.BRAWL_STARS_API_TOKEN;
+  delete process.env.BRAWL_STARS_API_TOKEN;
+  try {
+    const manualFinal = await recordTournamentMatchResult(db, actor, {
+      matchId: 'm-playoff-open',
+      teamAScore: 2,
+      teamBScore: 1,
+      finalize: true,
+    });
+    assert.equal(manualFinal.ok, true);
+    if (manualFinal.ok) {
+      assert.equal(manualFinal.status, 'completed');
+      assert.equal(manualFinal.winnerTeamId, 'team-a');
+    }
+    const storedMatch = store.get('matches/m-playoff-open') as { status?: string; nxfScore?: number };
+    assert.equal(storedMatch.status, 'completed');
+    assert.equal(storedMatch.nxfScore, 2);
+  } finally {
+    if (prevToken !== undefined) process.env.BRAWL_STARS_API_TOKEN = prevToken;
+  }
+});
+
+test('Etapa 4 — Governança: último Admin Principal permite papel duplo (player), bloqueia rebaixamento e preserva histórico ao desvincular elenco', async () => {
+  const { db, store } = createMockFirestore({
+    'systemSettings/global': { primaryAdminCount: 1 },
+    'teams/nxf-alpha': { id: 'nxf-alpha', name: 'NXF Alpha', active: true, isPublic: true },
+    'users/u_primary': {
+      uid: 'u_primary',
+      fullName: 'Líder Único',
+      displayName: 'LiderUnico',
+      code: '#ADM1',
+      roles: ['primary_admin'],
+      teamIds: [],
+      status: 'active',
+    },
+    'admins/u_primary': {
+      uid: 'u_primary',
+      role: 'primary_admin',
+      permissions: ['*'],
+      active: true,
+    },
+    'users/u_member': {
+      uid: 'u_member',
+      fullName: 'Atleta Teste',
+      displayName: 'AtletaTeste',
+      code: '#P99',
+      roles: ['player'],
+      teamIds: ['nxf-alpha'],
+      status: 'active',
+    },
+    'publicProfiles/u_member': {
+      uid: 'u_member',
+      nickname: 'AtletaTeste',
+      teamIds: ['nxf-alpha'],
+      publicRole: 'Jogador Oficial',
+      visible: true,
+    },
+    'teamMemberships/nxf-alpha_u_member': {
+      teamId: 'nxf-alpha',
+      uid: 'u_member',
+      nickname: 'AtletaTeste',
+      roleInTeam: 'starter',
+      status: 'active',
+    },
+    'trainings/tr-1': {
+      teamId: 'nxf-alpha',
+      title: 'Scrim Histórico',
+      status: 'completed',
+    },
+    'attendance/tr-1_u_member': {
+      trainingId: 'tr-1',
+      teamId: 'nxf-alpha',
+      uid: 'u_member',
+      playerStatus: 'confirmed',
+      coachVerifiedStatus: 'present',
+    },
+    'matches/m-1': {
+      teamId: 'nxf-alpha',
+      status: 'completed',
+      nxfScore: 2,
+      opponentScore: 0,
+    },
+    'invitations/inv-cancel-e4': {
+      targetName: 'Convidado Cancelado',
+      role: 'player',
+      status: 'pending',
+      tokenHash: 'hash-e4',
+    },
+  });
+
+  const mockAuth = {
+    async setCustomUserClaims() {},
+    async revokeRefreshTokens() {},
+  };
+
+  const primaryActor = {
+    uid: 'u_primary',
+    displayName: 'LiderUnico',
+    capabilities: resolveServerCapabilities(
+      store.get('users/u_primary') as never,
+      store.get('admins/u_primary') as never
+    ),
+  };
+
+  // 1. Rebaixar Admin Principal para delegated_admin via assignUserRole é bloqueado (409)
+  const blockDowngrade = await assignUserRole(db, mockAuth, primaryActor, {
+    targetUid: 'u_primary',
+    role: 'delegated_admin',
+  });
+  assert.equal(blockDowngrade.ok, false);
+  assert.equal(blockDowngrade.status, 409);
+
+  // 2. Adicionar papel esportivo 'player' ao Admin Principal preserva 'primary_admin' (papel duplo)
+  const dualRoleRes = await assignUserRole(db, mockAuth, primaryActor, {
+    targetUid: 'u_primary',
+    role: 'player',
+  });
+  assert.equal(dualRoleRes.ok, true);
+  assert.deepEqual(
+    new Set((store.get('users/u_primary') as { roles: string[] }).roles),
+    new Set(['primary_admin', 'player'])
+  );
+
+  // 3. Cancelamento de convite pendente muda status para revoked e impede novo cancelamento
+  const cancelRes = await cancelPendingInvitation(db, primaryActor, 'inv-cancel-e4');
+  assert.equal(cancelRes.ok, true);
+  assert.equal((store.get('invitations/inv-cancel-e4') as { status?: string }).status, 'revoked');
+  const cancelAgain = await cancelPendingInvitation(db, primaryActor, 'inv-cancel-e4');
+  assert.equal(cancelAgain.ok, false);
+  assert.equal(cancelAgain.status, 409);
+
+  // 4. Remover vínculo do elenco mantém histórico de treinos, presenças e partidas intacto
+  const endRes = await endTeamMembership(db, primaryActor, {
+    teamId: 'nxf-alpha',
+    targetUid: 'u_member',
+  });
+  assert.equal(endRes.ok, true);
+  assert.equal(
+    (store.get('teamMemberships/nxf-alpha_u_member') as { status?: string }).status,
+    'transferred'
+  );
+  assert.deepEqual((store.get('users/u_member') as { teamIds: string[] }).teamIds, []);
+  assert.ok(store.get('trainings/tr-1'));
+  assert.ok(store.get('attendance/tr-1_u_member'));
+  assert.ok(store.get('matches/m-1'));
+});
+
 
 
 

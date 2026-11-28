@@ -13,7 +13,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { db } from '../../lib/firebase';
 import { useAuth } from '../../context/AuthContext';
 import { formatFirestoreDate } from '../../lib/permissions';
 import { EmptyState, LoadingSkeleton } from '../../components/common/StateViews';
@@ -21,7 +21,7 @@ import {
   AdminFeedbackBanner,
   AdminPageHeader,
 } from '../../components/common/AdminUi';
-import type { Attendance, Team, Training } from '../../types/nxf';
+import type { Attendance, Team, TeamMembership, Training } from '../../types/nxf';
 
 const PLAYER_STATUS_LABELS: Record<Attendance['playerStatus'], string> = {
   pending: 'Pendente',
@@ -52,6 +52,7 @@ function toMillis(ts: unknown): number {
 export function TrainingsPage() {
   const { firebaseUser, publicProfile, userDoc, capabilities } = useAuth();
   const [teams, setTeams] = useState<Team[]>([]);
+  const [memberships, setMemberships] = useState<TeamMembership[]>([]);
   const [trainings, setTrainings] = useState<Training[]>([]);
   const [attendanceMap, setAttendanceMap] = useState<Record<string, Attendance[]>>({});
   const [loading, setLoading] = useState(true);
@@ -150,31 +151,71 @@ export function TrainingsPage() {
       () => {}
     );
 
+    const u4 = canManageTrainings
+      ? onSnapshot(
+          query(collection(db, 'teamMemberships'), where('status', '==', 'active')),
+          (s) =>
+            setMemberships(
+              s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TeamMembership, 'id'>) }))
+            ),
+          () => {}
+        )
+      : () => {};
+
     return () => {
       u1();
       u2();
       u3();
+      u4();
     };
   }, [
     firebaseUser,
     canListAllTrainings,
+    canManageTrainings,
     capabilities.isManager,
     capabilities.isCoach,
     capabilities.teamIds,
   ]);
 
+  // Equipes onde o usuário atua especificamente como gestor ou técnico
+  const managedTeamIds = useMemo(() => {
+    if (canListAllTrainings) return new Set(teams.map((t) => t.id));
+    const explicit = new Set(
+      memberships
+        .filter(
+          (m) =>
+            m.uid === firebaseUser?.uid &&
+            m.status === 'active' &&
+            (m.roleInTeam === 'manager' || m.roleInTeam === 'coach')
+        )
+        .map((m) => m.teamId)
+    );
+    if (explicit.size > 0) return explicit;
+    return new Set(capabilities.teamIds);
+  }, [canListAllTrainings, capabilities.teamIds, firebaseUser?.uid, memberships, teams]);
+
   // Equipes permitidas no seletor de agendamento
   const schedulableTeams = useMemo(() => {
     if (canListAllTrainings) return teams;
-    const allowed = new Set(capabilities.teamIds);
-    return teams.filter((t) => allowed.has(t.id));
-  }, [canListAllTrainings, capabilities.teamIds, teams]);
+    return teams.filter((t) => managedTeamIds.has(t.id));
+  }, [canListAllTrainings, managedTeamIds, teams]);
 
   useEffect(() => {
     if (schedulableTeams.length > 0 && !schedulableTeams.some((t) => t.id === teamId)) {
       setTeamId(schedulableTeams[0].id);
     }
   }, [schedulableTeams, teamId]);
+
+  const rosterByTeamId = useMemo(() => {
+    const map = new Map<string, TeamMembership[]>();
+    memberships.forEach((m) => {
+      if (m.status !== 'active') return;
+      const list = map.get(m.teamId) || [];
+      list.push(m);
+      map.set(m.teamId, list);
+    });
+    return map;
+  }, [memberships]);
 
   const filteredTrainings = useMemo(() => {
     if (filterTeamId === 'all') return trainings;
@@ -232,8 +273,8 @@ export function TrainingsPage() {
       setShowScheduleForm(false);
       setFeedback(`Treino agendado para ${teamObj?.name || teamId}.`);
     } catch (err) {
+      console.error('Erro ao agendar treinamento:', err);
       setErrorMsg('Não foi possível agendar o treinamento. Verifique suas permissões na equipe.');
-      handleFirestoreError(err, OperationType.CREATE, 'trainings');
     } finally {
       setScheduling(false);
     }
@@ -280,38 +321,96 @@ export function TrainingsPage() {
           : `Ausência justificada registrada para "${training.title}".`
       );
     } catch (err) {
+      console.error('Erro ao registrar resposta de presença:', err);
       setErrorMsg('Não foi possível registrar sua resposta de presença.');
-      handleFirestoreError(err, OperationType.WRITE, `attendance/${docId}`);
     }
   };
 
   const handleCoachMarkAttendance = async (
-    att: Attendance,
+    training: Training,
+    entry: {
+      uid: string;
+      nickname: string;
+      existingDocId?: string;
+    },
     status: 'present' | 'absent' | 'justified'
   ) => {
     if (!firebaseUser) return;
     setErrorMsg('');
+    const docId = entry.existingDocId || `${training.id}_${entry.uid}`;
+    const cleanNick = (entry.nickname || entry.uid).slice(0, 32);
     try {
-      await updateDoc(doc(db, 'attendance', att.id), {
-        coachVerifiedStatus: status,
-        verifiedBy: firebaseUser.uid,
-        updatedAt: serverTimestamp(),
-      });
+      if (entry.existingDocId) {
+        await updateDoc(doc(db, 'attendance', docId), {
+          coachVerifiedStatus: status,
+          verifiedBy: firebaseUser.uid,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(doc(db, 'attendance', docId), {
+          trainingId: training.id,
+          teamId: training.teamId,
+          uid: entry.uid,
+          nickname: cleanNick,
+          playerStatus: 'pending',
+          justification: '',
+          coachVerifiedStatus: status,
+          verifiedBy: firebaseUser.uid,
+          updatedAt: serverTimestamp(),
+        });
+      }
       setFeedback(
-        `Presença de ${att.nickname || att.uid} marcada como ${COACH_STATUS_LABELS[status]}.`
+        `Presença de ${cleanNick} marcada como ${COACH_STATUS_LABELS[status]}.`
       );
     } catch (err) {
+      console.error('Erro ao atualizar chamada do técnico:', err);
       setErrorMsg('Não foi possível atualizar a chamada do técnico.');
-      handleFirestoreError(err, OperationType.UPDATE, `attendance/${att.id}`);
     }
   };
 
   const renderTrainingCard = (tr: Training, isUpcoming: boolean) => {
     const list = attendanceMap[tr.id] || [];
+    const canCoachThisTraining = canManageTrainings && managedTeamIds.has(tr.teamId);
     const myAttendance = firebaseUser
       ? list.find((a) => a.uid === firebaseUser.uid)
       : undefined;
     const confirmedCount = list.filter((a) => a.playerStatus === 'confirmed').length;
+
+    // Mescla registros de presença existentes com elenco ativo da equipe para permitir chamada completa
+    const mergedAttendanceRows: Array<{
+      key: string;
+      uid: string;
+      nickname: string;
+      playerStatus: Attendance['playerStatus'];
+      coachVerifiedStatus: Attendance['coachVerifiedStatus'];
+      justification?: string;
+      existingDocId?: string;
+    }> = list.map((att) => ({
+      key: att.id,
+      uid: att.uid,
+      nickname: att.nickname || att.uid,
+      playerStatus: att.playerStatus,
+      coachVerifiedStatus: att.coachVerifiedStatus,
+      justification: att.justification,
+      existingDocId: att.id,
+    }));
+
+    if (canCoachThisTraining) {
+      const seenUids = new Set(list.map((a) => a.uid));
+      const roster = rosterByTeamId.get(tr.teamId) || [];
+      roster.forEach((member) => {
+        if (!seenUids.has(member.uid)) {
+          seenUids.add(member.uid);
+          mergedAttendanceRows.push({
+            key: `roster_${tr.id}_${member.uid}`,
+            uid: member.uid,
+            nickname: member.nickname || member.uid,
+            playerStatus: 'pending',
+            coachVerifiedStatus: 'unmarked',
+          });
+        }
+      });
+    }
 
     return (
       <article
@@ -394,19 +493,19 @@ export function TrainingsPage() {
           </div>
         </div>
 
-        {list.length > 0 && (
+        {mergedAttendanceRows.length > 0 && (
           <div className="border-t border-white/8 pt-3 space-y-2">
             <p className="text-xs font-semibold text-[#A1A1AA]">
-              Lista de presença ({list.length})
+              Lista de presença ({mergedAttendanceRows.length})
             </p>
             <div className="space-y-1.5">
-              {list.map((att) => (
+              {mergedAttendanceRows.map((att) => (
                 <div
-                  key={att.id}
+                  key={att.key}
                   className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs bg-[#0D0D10] border border-white/6 rounded-md px-3 py-2.5"
                 >
                   <div className="space-y-0.5">
-                    <span className="font-semibold text-white">{att.nickname || att.uid}</span>
+                    <span className="font-semibold text-white">{att.nickname}</span>
                     <span className="text-[#A1A1AA]">
                       {' '}
                       · Jogador: {PLAYER_STATUS_LABELS[att.playerStatus]} · Técnico:{' '}
@@ -420,13 +519,23 @@ export function TrainingsPage() {
                       </p>
                     )}
                   </div>
-                  {canManageTrainings && (
+                  {canCoachThisTraining && (
                     <div className="flex items-center gap-1.5 shrink-0">
                       {(['present', 'absent', 'justified'] as const).map((st) => (
                         <button
                           key={st}
                           type="button"
-                          onClick={() => void handleCoachMarkAttendance(att, st)}
+                          onClick={() =>
+                            void handleCoachMarkAttendance(
+                              tr,
+                              {
+                                uid: att.uid,
+                                nickname: att.nickname,
+                                existingDocId: att.existingDocId,
+                              },
+                              st
+                            )
+                          }
                           className={`px-2.5 min-h-[34px] rounded text-[11px] font-medium transition-colors ${
                             att.coachVerifiedStatus === st
                               ? 'bg-[#DC172B] text-white'

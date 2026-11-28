@@ -28,7 +28,7 @@ import {
   serverTimestamp,
   Timestamp,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { db } from '../../lib/firebase';
 import { apiFetch } from '../../lib/apiClient';
 import { useAuth } from '../../context/AuthContext';
 import { formatFirestoreDate } from '../../lib/permissions';
@@ -637,7 +637,8 @@ export function CompetitiveAdminPage() {
       setMTournamentName('');
       setFeedback('Partida avulsa agendada com sucesso.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, 'matches');
+      console.error('Erro ao agendar partida avulsa:', err);
+      setErrorMsg('Não foi possível agendar a partida. Verifique suas permissões.');
     }
   };
 

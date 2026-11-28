@@ -21,7 +21,7 @@ import {
   updateDoc,
   where,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { db } from '../../lib/firebase';
 import { apiFetch } from '../../lib/apiClient';
 import { useAuth } from '../../context/AuthContext';
 import { formatFirestoreDate, ROLE_LABELS } from '../../lib/permissions';
@@ -156,15 +156,17 @@ export function CandidatePortalPage() {
         fullName: cleanFull,
         displayName: cleanNick,
         brawlTag: cleanTag,
-        brawlTagStatus:
-          cleanTag && cleanTag !== userDoc?.brawlTag
+        brawlTagStatus: !cleanTag
+          ? 'none'
+          : cleanTag !== userDoc?.brawlTag
             ? 'pending'
             : userDoc?.brawlTagStatus || 'none',
         updatedAt: serverTimestamp(),
       });
       setFeedback('Dados da conta atualizados com sucesso.');
     } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, `users/${firebaseUser.uid}`);
+      console.error('Erro ao atualizar dados da conta:', err);
+      setErrorMsg('Não foi possível salvar os dados da conta.');
     } finally {
       setSavingProfile(false);
     }

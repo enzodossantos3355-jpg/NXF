@@ -1153,6 +1153,20 @@ export async function recordTournamentMatchResult(
     };
   }
 
+  if (match.tournamentId && match.stage) {
+    const tSnap = await db.doc(`tournaments/${match.tournamentId}`).get();
+    const lockedStages = Array.isArray(tSnap.data()?.lockedStages)
+      ? (tSnap.data()?.lockedStages as string[])
+      : [];
+    if (lockedStages.includes(match.stage)) {
+      return {
+        ok: false,
+        status: 409,
+        error: 'Esta fase do campeonato já foi encerrada e bloqueada contra novas alterações.',
+      };
+    }
+  }
+
   const format: MatchFormat =
     match.format === 'MD5' || match.format === 'MD7' ? match.format : 'MD3';
   const winsNeeded = winsNeededForFormat(format);
