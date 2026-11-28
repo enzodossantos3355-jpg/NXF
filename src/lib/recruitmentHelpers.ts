@@ -1,4 +1,4 @@
-import { validateBrawlTagFormat } from './memberEligibility';
+import { validateBrawlTagFormat } from './memberEligibility.ts';
 
 export interface RecruitmentFieldSpec {
   key:
