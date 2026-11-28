@@ -55,7 +55,7 @@ export function buildPanelNavigation(capabilities: UnifiedCapabilities): PanelNa
           id: 'profile',
           label: 'Meu perfil',
           shortLabel: 'Perfil',
-          description: 'Avatar, banner, bio, layout público e Brawl Tag.',
+          description: 'Foto por upload, bio, redes sociais, layout público e Brawl Tag.',
           to: '/painel/perfil',
           icon: 'profile',
           visible: true,

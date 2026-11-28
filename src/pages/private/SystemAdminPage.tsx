@@ -41,6 +41,8 @@ import {
   LoadingSkeleton,
   PendingConfigNotice,
 } from '../../components/common/StateViews';
+import { BrawlPipelinePanel } from '../../components/common/AdminUi';
+import { isAdminOnlyProfile } from '../../lib/memberEligibility';
 import type {
   AdminGrant,
   AuditLog,
@@ -98,6 +100,7 @@ export function SystemAdminPage() {
   const [brawlStatusError, setBrawlStatusError] = useState('');
   const [testTagInput, setTestTagInput] = useState('');
   const [syncLoading, setSyncLoading] = useState(false);
+  const [pipelineRefreshSignal, setPipelineRefreshSignal] = useState(0);
 
   const [ticketSubject, setTicketSubject] = useState('');
   const [ticketCategory, setTicketCategory] = useState<SupportTicket['category']>('acesso');
@@ -126,6 +129,8 @@ export function SystemAdminPage() {
       setBrawlStatusError(
         err instanceof Error ? err.message : 'Não foi possível consultar /api/brawl/status.'
       );
+    } finally {
+      setPipelineRefreshSignal((n) => n + 1);
     }
   }, []);
 
@@ -558,24 +563,32 @@ export function SystemAdminPage() {
                           {u.roles.map((r) => ROLE_LABELS[r] || r).join(' · ')}
                         </td>
                         <td className="p-3 font-mono-tabular">
-                          <span className="text-white">{u.brawlTag || '—'}</span>
-                          {u.brawlTagStatus === 'pending' && (
-                            <span className="inline-flex gap-2 ml-2">
-                              <button
-                                type="button"
-                                onClick={() => void handleApproveBrawlTag(u, true)}
-                                className="text-[#EF3340] hover:underline font-sans font-semibold"
-                              >
-                                Aprovar
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => void handleApproveBrawlTag(u, false)}
-                                className="text-[#A1A1AA] hover:text-white hover:underline font-sans"
-                              >
-                                Rejeitar
-                              </button>
+                          {isAdminOnlyProfile(u) ? (
+                            <span className="font-sans text-[11px] text-[#71717A]">
+                              Opcional (perfil administrativo)
                             </span>
+                          ) : (
+                            <>
+                              <span className="text-white">{u.brawlTag || '—'}</span>
+                              {u.brawlTagStatus === 'pending' && (
+                                <span className="inline-flex gap-2 ml-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleApproveBrawlTag(u, true)}
+                                    className="text-[#EF3340] hover:underline font-sans font-semibold"
+                                  >
+                                    Aprovar
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleApproveBrawlTag(u, false)}
+                                    className="text-[#A1A1AA] hover:text-white hover:underline font-sans"
+                                  >
+                                    Rejeitar
+                                  </button>
+                                </span>
+                              )}
+                            </>
                           )}
                         </td>
                         <td className="p-3 text-right">
@@ -709,6 +722,13 @@ export function SystemAdminPage() {
               </p>
             </div>
           </div>
+
+          {/* Sequência Ponta a Ponta das Automações Brawl Stars */}
+          <BrawlPipelinePanel
+            refreshSignal={pipelineRefreshSignal}
+            onTriggerSync={() => void handleManualBrawlSync()}
+            syncBusy={syncLoading}
+          />
 
           {/* Diagnóstico Detalhado Supercell */}
           <div className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-5">

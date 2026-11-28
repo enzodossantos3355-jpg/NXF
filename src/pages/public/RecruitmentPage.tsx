@@ -1,21 +1,25 @@
 import React, { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { CheckCircle2, Send } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Send, X } from 'lucide-react';
 import {
   collection,
-  doc,
   onSnapshot,
   orderBy,
   query,
-  serverTimestamp,
-  setDoc,
   where,
 } from 'firebase/firestore';
-import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
+import { db } from '../../lib/firebase';
+import { apiFetch } from '../../lib/apiClient';
 import { useAuth } from '../../context/AuthContext';
 import { formatFirestoreDate } from '../../lib/permissions';
+import {
+  RECRUITMENT_FORM_FIELDS,
+  validateStructuredRecruitmentInput,
+  type StructuredRecruitmentInput,
+  type TagVerificationStatus,
+} from '../../lib/recruitmentHelpers';
 import { EmptyState, LoadingSkeleton } from '../../components/common/StateViews';
-import { BLUEPRINT_LIMITS, type Application, type Vacancy } from '../../types/nxf';
+import type { Application, Vacancy } from '../../types/nxf';
 
 const STAGE_LABELS: Record<Application['stage'], string> = {
   recebida: 'Recebida',
@@ -25,6 +29,15 @@ const STAGE_LABELS: Record<Application['stage'], string> = {
   rejeitada: 'Não selecionada',
 };
 
+const EMPTY_FORM: StructuredRecruitmentInput = {
+  nick: '',
+  email: '',
+  brawlTag: '',
+  competitiveExperience: '',
+  trainingAvailability: '',
+  motivation: '',
+};
+
 export function RecruitmentPage() {
   const { firebaseUser, userDoc } = useAuth();
   const [vacancies, setVacancies] = useState<Vacancy[]>([]);
@@ -32,9 +45,9 @@ export function RecruitmentPage() {
   const [loading, setLoading] = useState(true);
 
   const [activeVacancy, setActiveVacancy] = useState<Vacancy | null>(null);
-  const [brawlTag, setBrawlTag] = useState('');
-  const [answers, setAnswers] = useState<Record<string, string>>({});
+  const [formValues, setFormValues] = useState<StructuredRecruitmentInput>(EMPTY_FORM);
   const [submitting, setSubmitting] = useState(false);
+  const [formError, setFormError] = useState('');
   const [feedback, setFeedback] = useState('');
 
   useEffect(() => {
@@ -79,39 +92,67 @@ export function RecruitmentPage() {
     return () => unsub();
   }, [firebaseUser]);
 
+  const openApplicationModal = (vacancy: Vacancy) => {
+    setActiveVacancy(vacancy);
+    setFormError('');
+    setFeedback('');
+    setFormValues({
+      nick: userDoc?.displayName || firebaseUser?.displayName || '',
+      email: firebaseUser?.email && !firebaseUser.email.endsWith('@nxf.local') ? firebaseUser.email : '',
+      brawlTag: userDoc?.brawlTag || '',
+      competitiveExperience: '',
+      trainingAvailability: '',
+      motivation: '',
+    });
+  };
+
   const handleApply = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!firebaseUser || !activeVacancy) return;
+    setFormError('');
 
-    const appId = `${activeVacancy.id}_${firebaseUser.uid}`;
     if (myApplications[activeVacancy.id]) {
-      setFeedback('Você já possui uma inscrição enviada para esta vaga.');
+      setFormError('Você já possui uma inscrição enviada para esta vaga.');
+      return;
+    }
+
+    const validation = validateStructuredRecruitmentInput(formValues);
+    if (!validation.ok) {
+      setFormError(validation.error);
       return;
     }
 
     setSubmitting(true);
-    setFeedback('');
     try {
-      await setDoc(doc(db, 'applications', appId), {
-        vacancyId: activeVacancy.id,
-        teamId: activeVacancy.teamId,
-        applicantUid: firebaseUser.uid,
-        applicantName: (userDoc?.displayName || firebaseUser.displayName || 'Candidato').slice(
-          0,
-          BLUEPRINT_LIMITS.DISPLAY_NAME_MAX
-        ),
-        brawlTag: brawlTag.trim().toUpperCase().slice(0, BLUEPRINT_LIMITS.BRAWL_TAG_MAX),
-        answers,
-        stage: 'recebida',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
+      const res = await apiFetch<{
+        ok: boolean;
+        applicationId: string;
+        brawlTag: string;
+        tagVerificationStatus: TagVerificationStatus;
+        verifiedPlayerName?: string;
+      }>('/api/recruitment/apply', {
+        method: 'POST',
+        body: {
+          vacancyId: activeVacancy.id,
+          ...validation.data,
+        },
       });
+
       setActiveVacancy(null);
-      setBrawlTag('');
-      setAnswers({});
-      setFeedback('Candidatura registrada com sucesso. Acompanhe o status abaixo.');
+      setFormValues(EMPTY_FORM);
+      setFeedback(
+        res.tagVerificationStatus === 'verified'
+          ? `Candidatura registrada com sucesso! Brawl Tag ${res.brawlTag} verificada oficialmente${
+              res.verifiedPlayerName ? ` (${res.verifiedPlayerName})` : ''
+            }.`
+          : `Candidatura registrada com sucesso com a Tag ${res.brawlTag}. A verificação oficial na API Supercell ficou pendente e será concluída pela comissão.`
+      );
     } catch (err) {
-      handleFirestoreError(err, OperationType.CREATE, `applications/${appId}`);
+      setFormError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível enviar sua candidatura. Revise os campos e tente novamente.'
+      );
     } finally {
       setSubmitting(false);
     }
@@ -125,13 +166,17 @@ export function RecruitmentPage() {
         </p>
         <h1 className="font-display text-4xl font-bold text-white">Recrutamento</h1>
         <p className="text-sm text-[#A1A1AA] max-w-2xl">
-          Vagas abertas por divisão. Os dados de candidatura são privados e visíveis apenas para você e para a comissão responsável pela equipe.
+          Vagas abertas por divisão. Seu e-mail e suas respostas são privados e visíveis apenas para você e para a comissão autorizada de recrutamento.
         </p>
       </div>
 
       {feedback && (
-        <div className="p-4 bg-[#15151A] border border-[#DC172B]/50 rounded-md text-sm text-white">
-          {feedback}
+        <div
+          role="status"
+          className="p-4 bg-[#15151A] border border-emerald-500/45 rounded-lg text-sm text-white flex items-start gap-2.5"
+        >
+          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+          <span>{feedback}</span>
         </div>
       )}
 
@@ -158,7 +203,7 @@ export function RecruitmentPage() {
                   </p>
                   <h2 className="text-xl font-bold text-white">{v.title}</h2>
                   {v.requirements && (
-                    <p className="text-sm text-[#A1A1AA] whitespace-pre-line">
+                    <p className="text-sm text-[#A1A1AA] whitespace-pre-line leading-relaxed">
                       {v.requirements}
                     </p>
                   )}
@@ -171,18 +216,15 @@ export function RecruitmentPage() {
                       Inscrição enviada
                     </span>
                     <span className="text-[#A1A1AA]">
-                      Etapa atual: <strong className="text-white">{STAGE_LABELS[existingApp.stage]}</strong>
+                      Etapa atual:{' '}
+                      <strong className="text-white">{STAGE_LABELS[existingApp.stage]}</strong>
                     </span>
                   </div>
                 ) : firebaseUser ? (
                   <button
                     type="button"
-                    onClick={() => {
-                      setActiveVacancy(v);
-                      setBrawlTag(userDoc?.brawlTag || userDoc?.code || '');
-                      setFeedback('');
-                    }}
-                    className="inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-[#DC172B] hover:bg-[#EF3340] text-white text-xs font-semibold rounded-md transition-colors"
+                    onClick={() => openApplicationModal(v)}
+                    className="inline-flex items-center justify-center gap-2 px-4 min-h-[44px] sm:min-h-[40px] bg-[#DC172B] hover:bg-[#EF3340] text-white text-xs font-semibold rounded-md transition-colors"
                   >
                     <Send className="w-3.5 h-3.5" />
                     Inscrever-se nesta vaga
@@ -190,7 +232,7 @@ export function RecruitmentPage() {
                 ) : (
                   <Link
                     to="/entrar"
-                    className="inline-flex items-center justify-center px-4 py-2.5 bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-white text-xs font-semibold rounded-md transition-colors"
+                    className="inline-flex items-center justify-center px-4 min-h-[44px] sm:min-h-[40px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-white text-xs font-semibold rounded-md transition-colors"
                   >
                     Entre ou crie uma conta básica para se inscrever
                   </Link>
@@ -201,73 +243,115 @@ export function RecruitmentPage() {
         </div>
       )}
 
-      {/* Modal de candidatura */}
+      {/* Modal de candidatura com exatamente os 6 campos oficiais em ordem */}
       {activeVacancy && (
         <div
-          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4"
+          className="fixed inset-0 z-50 bg-black/80 flex items-center justify-center p-4 overflow-y-auto"
           role="dialog"
           aria-modal="true"
+          aria-labelledby="apply-modal-title"
         >
           <form
             onSubmit={handleApply}
-            className="w-full max-w-lg bg-[#15151A] border border-white/12 rounded-lg p-6 space-y-4"
+            className="w-full max-w-xl bg-[#15151A] border border-white/12 rounded-lg p-5 sm:p-6 space-y-4 my-auto"
           >
-            <div>
-              <p className="text-xs text-[#EF3340] font-medium">
-                {activeVacancy.teamName} · {activeVacancy.roleTarget}
-              </p>
-              <h2 className="text-xl font-bold text-white">{activeVacancy.title}</h2>
-            </div>
-
-            <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-[#A1A1AA]">
-                Tag no Brawl Stars (opcional)
-              </label>
-              <input
-                type="text"
-                maxLength={BLUEPRINT_LIMITS.BRAWL_TAG_MAX}
-                value={brawlTag}
-                onChange={(e) => setBrawlTag(e.target.value)}
-                placeholder="#EXEMPLO99"
-                className="w-full bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm font-mono-tabular text-white focus:border-[#DC172B] focus:outline-none"
-              />
-            </div>
-
-            {(activeVacancy.customFields && activeVacancy.customFields.length > 0
-              ? activeVacancy.customFields
-              : ['Disponibilidade de horários', 'Experiência competitiva anterior']
-            ).map((fieldLabel) => (
-              <div key={fieldLabel} className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#A1A1AA]">
-                  {fieldLabel}
-                </label>
-                <textarea
-                  required
-                  rows={2}
-                  maxLength={400}
-                  value={answers[fieldLabel] || ''}
-                  onChange={(e) =>
-                    setAnswers((prev) => ({ ...prev, [fieldLabel]: e.target.value }))
-                  }
-                  className="w-full bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm text-white focus:border-[#DC172B] focus:outline-none"
-                />
+            <div className="flex items-start justify-between gap-3 border-b border-white/8 pb-3">
+              <div>
+                <p className="text-xs text-[#EF3340] font-medium">
+                  {activeVacancy.teamName} · {activeVacancy.roleTarget}
+                </p>
+                <h2 id="apply-modal-title" className="text-xl font-bold text-white">
+                  {activeVacancy.title}
+                </h2>
               </div>
-            ))}
-
-            <div className="flex items-center justify-end gap-3 pt-2">
               <button
                 type="button"
                 onClick={() => setActiveVacancy(null)}
-                className="px-4 py-2 bg-[#202027] text-xs font-medium text-white rounded-md"
+                aria-label="Fechar formulário de candidatura"
+                className="p-1.5 text-[#A1A1AA] hover:text-white"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {formError && (
+              <div
+                role="alert"
+                className="p-3 bg-[#DC172B]/15 border border-[#DC172B]/55 rounded-md text-xs text-white flex items-start gap-2"
+              >
+                <AlertCircle className="w-4 h-4 text-[#EF3340] shrink-0 mt-0.5" />
+                <span>{formError}</span>
+              </div>
+            )}
+
+            <div className="space-y-3.5 max-h-[62vh] overflow-y-auto pr-1">
+              {RECRUITMENT_FORM_FIELDS.map((field, idx) => (
+                <div key={field.key} className="space-y-1.5">
+                  <label
+                    htmlFor={`recruit-${field.key}`}
+                    className="block text-xs font-medium text-[#E4E4E7]"
+                  >
+                    {idx + 1}. {field.answerLabel}{' '}
+                    <span className="text-[#EF3340]">*</span>
+                  </label>
+                  {field.inputType === 'textarea' ? (
+                    <textarea
+                      id={`recruit-${field.key}`}
+                      required={field.required}
+                      rows={field.key === 'motivation' ? 3 : 2}
+                      maxLength={field.maxLength}
+                      placeholder={field.placeholder}
+                      value={formValues[field.key]}
+                      onChange={(e) =>
+                        setFormValues((prev) => ({ ...prev, [field.key]: e.target.value }))
+                      }
+                      className="w-full bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm text-white placeholder:text-[#71717A] focus:border-[#DC172B] focus:outline-none"
+                    />
+                  ) : (
+                    <input
+                      id={`recruit-${field.key}`}
+                      type={field.inputType === 'email' ? 'email' : 'text'}
+                      required={field.required}
+                      maxLength={field.maxLength}
+                      placeholder={field.placeholder}
+                      value={formValues[field.key]}
+                      onChange={(e) =>
+                        setFormValues((prev) => ({
+                          ...prev,
+                          [field.key]:
+                            field.key === 'brawlTag'
+                              ? e.target.value.toUpperCase()
+                              : e.target.value,
+                        }))
+                      }
+                      className={`w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm text-white placeholder:text-[#71717A] focus:border-[#DC172B] focus:outline-none ${
+                        field.key === 'brawlTag' ? 'font-mono-tabular uppercase' : ''
+                      }`}
+                    />
+                  )}
+                  {field.key === 'brawlTag' && (
+                    <p className="text-[11px] text-[#71717A]">
+                      Obrigatória no formato # seguido de letras e números (ex.: #2PP ou #ABC1234).
+                    </p>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-white/8">
+              <button
+                type="button"
+                onClick={() => setActiveVacancy(null)}
+                className="px-4 min-h-[42px] bg-[#202027] hover:bg-[#2B2B35] text-xs font-medium text-white rounded-md"
               >
                 Cancelar
               </button>
               <button
                 type="submit"
                 disabled={submitting}
-                className="px-4 py-2 bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 text-xs font-semibold text-white rounded-md"
+                className="px-4 min-h-[42px] bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 text-xs font-semibold text-white rounded-md"
               >
-                {submitting ? 'Enviando...' : 'Enviar candidatura'}
+                {submitting ? 'Validando e enviando...' : 'Enviar candidatura'}
               </button>
             </div>
           </form>

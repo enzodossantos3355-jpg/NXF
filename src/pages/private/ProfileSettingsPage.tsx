@@ -10,6 +10,8 @@ import {
 } from '../../lib/profileMedia';
 import { useAuth } from '../../context/AuthContext';
 import { SafeImage } from '../../components/common/BrandMark';
+import { AdminPageHeader } from '../../components/common/AdminUi';
+import { isAdminOnlyProfile } from '../../lib/memberEligibility';
 import { BLUEPRINT_LIMITS, type ProfileLayout } from '../../types/nxf';
 
 const MAX_PROFILE_IMAGE_BYTES = 5 * 1024 * 1024;
@@ -188,26 +190,26 @@ export function ProfileSettingsPage() {
   };
 
   const activeManagedAvatar = resolveProfileAvatarUrl(avatarUrl);
+  const adminOnlyAccount = userDoc ? isAdminOnlyProfile(userDoc) : false;
 
   return (
     <div className="max-w-3xl space-y-6">
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-white/8 pb-4">
-        <div className="space-y-1">
-          <h1 className="font-display text-3xl font-bold text-white">Meu Perfil</h1>
-          <p className="text-sm text-[#A1A1AA]">
-            Atualize sua foto, biografia e redes sociais mantendo a identidade visual da NXF.
-          </p>
-        </div>
-        {publicProfile && (
-          <Link
-            to={`/membro/${firebaseUser?.uid}`}
-            className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3.5 min-h-[40px] bg-[#15151A] border border-white/10 rounded-md text-xs font-semibold text-white hover:bg-[#202027] shrink-0"
-          >
-            Ver perfil público
-            <ExternalLink className="w-3.5 h-3.5" />
-          </Link>
-        )}
-      </div>
+      <AdminPageHeader
+        groupLabel="Conta"
+        title="Meu Perfil"
+        description="Atualize sua foto pelo dispositivo, biografia e redes sociais mantendo a identidade visual da NXF."
+        actions={
+          publicProfile ? (
+            <Link
+              to={`/membro/${firebaseUser?.uid}`}
+              className="inline-flex items-center gap-1.5 px-3.5 min-h-[44px] sm:min-h-[40px] bg-[#15151A] border border-white/10 rounded-md text-xs font-semibold text-white hover:bg-[#202027] shrink-0"
+            >
+              Ver perfil público
+              <ExternalLink className="w-3.5 h-3.5" />
+            </Link>
+          ) : null
+        }
+      />
 
       {statusMsg && (
         <div className="p-3.5 bg-[#15151A] border border-white/15 rounded-md text-xs text-white">
@@ -312,7 +314,9 @@ export function ProfileSettingsPage() {
 
           <div className="space-y-1.5">
             <label className="block text-xs font-medium text-[#A1A1AA]">
-              Code da conta / Tag Brawl Stars
+              {adminOnlyAccount
+                ? 'Tag Brawl Stars (opcional · perfil administrativo)'
+                : 'Code da conta / Tag Brawl Stars'}
             </label>
             <input
               type="text"
@@ -323,7 +327,9 @@ export function ProfileSettingsPage() {
               className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm font-mono-tabular text-white focus:border-[#DC172B] focus:outline-none"
             />
             <p className="text-[11px] text-[#71717A] font-mono-tabular">
-              Code: {userDoc?.code || '—'} · Status Tag: {userDoc?.brawlTagStatus || 'none'}
+              {adminOnlyAccount
+                ? `Code: ${userDoc?.code || '—'} · Fora da sincronização de jogadores`
+                : `Code: ${userDoc?.code || '—'} · Status Tag: ${userDoc?.brawlTagStatus || 'none'}`}
             </p>
           </div>
         </div>

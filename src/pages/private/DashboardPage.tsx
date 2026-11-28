@@ -29,6 +29,7 @@ import {
   type MatchTrackerCandidateItem,
 } from '../../lib/competitiveService';
 import { ErrorState, LoadingSkeleton } from '../../components/common/StateViews';
+import { AdminPageHeader } from '../../components/common/AdminUi';
 import type {
   Application,
   Match,
@@ -345,6 +346,11 @@ export function DashboardPage() {
     return activeTeams.filter((t) => !populatedTeamIds.has(t.id));
   }, [activeTeams, membershipsState]);
 
+  const uniqueSportingMembersCount = useMemo(() => {
+    if (membershipsState.status !== 'ready') return undefined;
+    return new Set(membershipsState.data.map((m) => m.uid)).size;
+  }, [membershipsState]);
+
   // Constrói lista confirmada de pendências operacionais
   const pendencies = useMemo<OperationalPendency[]>(() => {
     const items: OperationalPendency[] = [];
@@ -560,28 +566,21 @@ export function DashboardPage() {
 
   return (
     <div className="space-y-8">
-      {/* Cabeçalho da Visão Geral */}
-      <div className="border-b border-white/8 pb-5 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-        <div className="space-y-1.5">
-          <h1 className="font-display text-3xl sm:text-4xl font-bold text-white leading-tight">
-            Visão Geral Operacional
-          </h1>
-          <p className="text-sm text-[#A1A1AA]">
-            Acesso ativo como{' '}
-            <span className="text-[#E4E4E7] font-medium">
-              {capabilities.roles.map((r) => ROLE_LABELS[r]).join(' · ')}
-            </span>
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={handleRetryAll}
-          className="self-start sm:self-auto inline-flex items-center gap-2 px-3.5 min-h-[40px] rounded-md bg-[#15151A] hover:bg-[#202027] border border-white/10 text-xs font-semibold text-[#D4D4D8] hover:text-white transition-colors whitespace-nowrap"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          <span>Atualizar painel</span>
-        </button>
-      </div>
+      <AdminPageHeader
+        groupLabel="Visão Geral"
+        title="Visão Geral Operacional"
+        description={`Acesso ativo como ${capabilities.roles.map((r) => ROLE_LABELS[r]).join(' · ')}.`}
+        actions={
+          <button
+            type="button"
+            onClick={handleRetryAll}
+            className="inline-flex items-center gap-2 px-3.5 min-h-[44px] sm:min-h-[40px] rounded-md bg-[#15151A] hover:bg-[#202027] border border-white/10 text-xs font-semibold text-[#D4D4D8] hover:text-white transition-colors whitespace-nowrap"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Atualizar painel</span>
+          </button>
+        }
+      />
 
       {/* Faixa de Indicadores Confirmados (zero só após consulta bem-sucedida) */}
       <section aria-label="Resumo operacional" className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
@@ -595,16 +594,12 @@ export function DashboardPage() {
           </div>
         </div>
 
-        <div className="bg-[#15151A] border border-white/8 rounded-lg p-4 space-y-1.5">
-          <p className="text-xs text-[#A1A1AA]">Integrantes em elenco</p>
+        <div className="bg-[#15151A] border border-white/8 rounded-lg p-4 space-y-1">
+          <p className="text-xs text-[#A1A1AA]">Integrantes esportivos</p>
           <div>
-            {renderMetricValue(
-              membershipsState.status,
-              membershipsState.status === 'ready'
-                ? membershipsState.data.length
-                : undefined
-            )}
+            {renderMetricValue(membershipsState.status, uniqueSportingMembersCount)}
           </div>
+          <p className="text-[11px] text-[#71717A]">Exclui perfis somente admin</p>
         </div>
 
         <div className="bg-[#15151A] border border-white/8 rounded-lg p-4 space-y-1.5">

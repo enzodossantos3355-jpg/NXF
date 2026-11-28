@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { FieldValue, Timestamp, type Firestore } from 'firebase-admin/firestore';
 import { getAdminServices } from './firebaseAdmin.ts';
+import { isAdminOnlyProfile } from '../src/lib/memberEligibility.ts';
 
 const DEFAULT_SYNC_INTERVAL_HOURS = 6;
 const LOCK_LEASE_MS = 10 * 60 * 1000; // 10 min lease against crashed workers
@@ -1739,15 +1740,52 @@ export async function syncBrawlStarsStats(
   const approvedUsersList: Array<{ uid: string; displayName?: string; brawlTag: string }> = [];
 
   try {
-    const approvedUsers = await db
-      .collection('users')
-      .where('brawlTagStatus', '==', 'approved')
-      .where('status', '==', 'active')
-      .limit(100)
-      .get();
+    const [approvedUsers, activeMembershipsSnap] = await Promise.all([
+      db
+        .collection('users')
+        .where('brawlTagStatus', '==', 'approved')
+        .where('status', '==', 'active')
+        .limit(100)
+        .get(),
+      db.collection('teamMemberships').where('status', '==', 'active').limit(500).get(),
+    ]);
 
-    for (let idx = 0; idx < approvedUsers.docs.length; idx++) {
-      const userDoc = approvedUsers.docs[idx];
+    const activeMemberships = activeMembershipsSnap.docs.map((d) => {
+      const m = d.data() || {};
+      return {
+        uid: String(m.uid || ''),
+        status: 'active' as const,
+        roleInTeam: (m.roleInTeam ? String(m.roleInTeam) : 'starter') as
+          | 'manager'
+          | 'coach'
+          | 'starter'
+          | 'reserve'
+          | 'analyst',
+      };
+    });
+
+    const eligibleDocs = approvedUsers.docs.filter((userDoc) => {
+      const data = userDoc.data();
+      const rawTag = normalizeBrawlTag(data.brawlTag);
+      if (!rawTag) return false;
+      // Exclui perfis exclusivamente administrativos (preserva quem também atua como jogador ou possui elenco ativo)
+      if (
+        isAdminOnlyProfile(
+          {
+            uid: userDoc.id,
+            roles: Array.isArray(data.roles) ? data.roles : [],
+            teamIds: Array.isArray(data.teamIds) ? data.teamIds : [],
+          },
+          activeMemberships
+        )
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    for (let idx = 0; idx < eligibleDocs.length; idx++) {
+      const userDoc = eligibleDocs[idx];
       const data = userDoc.data();
       const rawTag = normalizeBrawlTag(data.brawlTag);
       if (!rawTag) continue;
@@ -1867,7 +1905,7 @@ export async function syncBrawlStarsStats(
       await recomputeOrgAnalytics(db, approvedUsersList);
     }
 
-    const noApprovedTagsYet = approvedUsers.empty;
+    const noApprovedTagsYet = approvedUsersList.length === 0;
     const brawlApiConfigured = fatalAuthOrIpBlocked
       ? false
       : verifiedByRealApi
@@ -2024,3 +2062,237 @@ export function startBrawlStarsScheduler(): void {
   setTimeout(runSafe, 15_000).unref();
   setInterval(runSafe, 30 * 60 * 1000).unref();
 }
+
+export interface BrawlPipelineStage {
+  id: 'approved_tags' | 'player_sync' | 'battlelog_collection' | 'match_tracker' | 'manual_review';
+  label: string;
+  state: 'ok' | 'warning' | 'error' | 'idle';
+  summary: string;
+  metricLabel: string;
+  lastTimestamp: string | null;
+}
+
+export interface BrawlAutomationPipelineSnapshot {
+  status: BrawlStatusSnapshot;
+  approvedPlayersCount: number;
+  excludedAdminOnlyCount: number;
+  pendingTagApprovalsCount: number;
+  storedBattlesCount: number;
+  pendingReviewCount: number;
+  lastSuccessAt: string | null;
+  failedStage: BrawlPipelineStage['id'] | null;
+  failedStageLabel: string | null;
+  nextAction: string;
+  stages: BrawlPipelineStage[];
+}
+
+/**
+ * Consolida a sequência completa das automações Brawl Stars:
+ * Tag aprovada -> Sincronização de jogadores -> Coleta de Battlelog -> Match Tracker -> Revisão manual.
+ */
+export async function getBrawlAutomationPipeline(
+  deps?: Partial<BrawlServiceDeps>
+): Promise<BrawlAutomationPipelineSnapshot> {
+  const status = await getBrawlSyncStatus(deps);
+  const db = deps?.db || getAdminServices().db;
+
+  if (!db) {
+    return {
+      status,
+      approvedPlayersCount: 0,
+      excludedAdminOnlyCount: 0,
+      pendingTagApprovalsCount: 0,
+      storedBattlesCount: 0,
+      pendingReviewCount: 0,
+      lastSuccessAt: status.lastSuccessAt,
+      failedStage: 'player_sync',
+      failedStageLabel: 'Sincronização de jogadores',
+      nextAction: status.nextAction,
+      stages: [],
+    };
+  }
+
+  const [
+    usersApprovedSnap,
+    usersPendingSnap,
+    activeMembershipsSnap,
+    battlesSnap,
+    trackerJobSnap,
+    pendingCandidatesSnap,
+  ] = await Promise.all([
+    db.collection('users').where('brawlTagStatus', '==', 'approved').where('status', '==', 'active').limit(200).get(),
+    db.collection('users').where('brawlTagStatus', '==', 'pending').where('status', '==', 'active').limit(100).get(),
+    db.collection('teamMemberships').where('status', '==', 'active').limit(500).get(),
+    db.collection('brawlBattles').limit(200).get(),
+    db.doc('systemJobs/matchTrackerSync').get(),
+    db.collection('matchTrackerCandidates').where('status', '==', 'pending_review').limit(100).get(),
+  ]);
+
+  const activeMemberships = activeMembershipsSnap.docs.map((d) => {
+    const m = d.data() || {};
+    return {
+      uid: String(m.uid || ''),
+      status: 'active' as const,
+      roleInTeam: (m.roleInTeam ? String(m.roleInTeam) : 'starter') as
+        | 'manager'
+        | 'coach'
+        | 'starter'
+        | 'reserve'
+        | 'analyst',
+    };
+  });
+
+  let approvedPlayersCount = 0;
+  let excludedAdminOnlyCount = 0;
+  for (const d of usersApprovedSnap.docs) {
+    const data = d.data() || {};
+    if (!normalizeBrawlTag(data.brawlTag)) continue;
+    if (
+      isAdminOnlyProfile(
+        {
+          uid: d.id,
+          roles: Array.isArray(data.roles) ? data.roles : [],
+          teamIds: Array.isArray(data.teamIds) ? data.teamIds : [],
+        },
+        activeMemberships
+      )
+    ) {
+      excludedAdminOnlyCount += 1;
+    } else {
+      approvedPlayersCount += 1;
+    }
+  }
+
+  const pendingTagApprovalsCount = usersPendingSnap.docs.length;
+  const storedBattlesCount = battlesSnap.docs.length;
+  const pendingReviewCount = pendingCandidatesSnap.docs.length;
+  const trackerJob = trackerJobSnap.exists ? trackerJobSnap.data() || {} : {};
+  const trackerLastRunAt = formatTs(trackerJob.lastRunAt || trackerJob.lastRunAtMs);
+  const trackerLastStatus = String(trackerJob.lastStatus || 'idle');
+  const trackerLastError = trackerJob.lastError ? String(trackerJob.lastError) : null;
+  const trackerAutoGames = Number(trackerJob.lastAutoRegisteredGames || 0);
+
+  const authOrConfigFailed =
+    status.diagnosticCategory === 'missing_config' ||
+    status.diagnosticCategory === 'auth_rejected' ||
+    status.diagnosticCategory === 'temporary_unavailable';
+
+  const stages: BrawlPipelineStage[] = [
+    {
+      id: 'approved_tags',
+      label: '1. Tags aprovadas',
+      state:
+        approvedPlayersCount > 0 ? 'ok' : pendingTagApprovalsCount > 0 ? 'warning' : 'idle',
+      summary:
+        approvedPlayersCount > 0
+          ? `${approvedPlayersCount} jogador(es) elegível(is) com tag aprovada${
+              excludedAdminOnlyCount > 0
+                ? ` (${excludedAdminOnlyCount} perfil(is) exclusivamente administrativo(s) excluído(s))`
+                : ''
+            }.`
+          : 'Nenhum jogador esportivo com Brawl Tag aprovada para sincronização.',
+      metricLabel: `${approvedPlayersCount} aprovada(s)${
+        pendingTagApprovalsCount > 0 ? ` · ${pendingTagApprovalsCount} pendente(s)` : ''
+      }`,
+      lastTimestamp: null,
+    },
+    {
+      id: 'player_sync',
+      label: '2. Sincronização de jogadores',
+      state: status.isOperational
+        ? 'ok'
+        : authOrConfigFailed
+          ? 'error'
+          : status.diagnosticCategory === 'tag_not_found' ||
+              status.diagnosticCategory === 'awaiting_verification'
+            ? 'warning'
+            : 'idle',
+      summary: status.isOperational
+        ? `Última sincronização validada com ${status.lastSuccessCount} jogador(es) atualizado(s).`
+        : status.lastError || status.nextAction,
+      metricLabel: status.lastHttpStatus
+        ? `HTTP ${status.lastHttpStatus} · ${status.lastSuccessCount} ok / ${status.lastErrorCount} erro(s)`
+        : `${status.lastSuccessCount} ok / ${status.lastErrorCount} erro(s)`,
+      lastTimestamp: status.lastRunAt,
+    },
+    {
+      id: 'battlelog_collection',
+      label: '3. Coleta de Battlelog',
+      state:
+        authOrConfigFailed
+          ? 'error'
+          : storedBattlesCount > 0
+            ? 'ok'
+            : status.isOperational
+              ? 'idle'
+              : 'warning',
+      summary:
+        authOrConfigFailed
+          ? 'Coleta de battlelogs bloqueada pela falha de autenticação/conectividade com a Supercell.'
+          : storedBattlesCount > 0
+            ? `${storedBattlesCount} batalha(s) deduplicada(s) armazenada(s) sem duplicidade.`
+            : 'Aguardando primeira coleta bem-sucedida de battlelog.',
+      metricLabel: `${storedBattlesCount} batalha(s) · +${status.lastNewBattlesCount ?? 0} no último ciclo`,
+      lastTimestamp: status.lastSuccessAt,
+    },
+    {
+      id: 'match_tracker',
+      label: '4. Match Tracker',
+      state:
+        trackerLastStatus === 'error' || authOrConfigFailed
+          ? 'error'
+          : trackerLastStatus === 'ok'
+            ? 'ok'
+            : 'idle',
+      summary:
+        trackerLastError ||
+        (trackerLastStatus === 'ok'
+          ? `Ciclo ativo com trava contra concorrência (${trackerAutoGames} jogo(s) confirmado(s) automaticamente).`
+          : 'Aguardando confrontos ativos ou ciclo do Match Tracker.'),
+      metricLabel: trackerJob.running
+        ? 'Em execução (lock ativo)'
+        : `${trackerAutoGames} jogo(s) auto-confirmado(s)`,
+      lastTimestamp: trackerLastRunAt,
+    },
+    {
+      id: 'manual_review',
+      label: '5. Revisão manual',
+      state: pendingReviewCount > 0 ? 'warning' : 'ok',
+      summary:
+        pendingReviewCount > 0
+          ? `${pendingReviewCount} correspondência(s) ambígua(s) aguardando confirmação administrativa.`
+          : 'Nenhuma correspondência ambígua pendente na fila de validação.',
+      metricLabel: `${pendingReviewCount} pendente(s)`,
+      lastTimestamp: trackerLastRunAt,
+    },
+  ];
+
+  const firstErrorStage = stages.find((s) => s.state === 'error') || null;
+  const firstWarningStage = !firstErrorStage ? stages.find((s) => s.state === 'warning') || null : null;
+  const failedStage = firstErrorStage?.id || null;
+  const failedStageLabel = firstErrorStage?.label || null;
+
+  let nextAction = status.nextAction;
+  if (!firstErrorStage && firstWarningStage) {
+    if (firstWarningStage.id === 'manual_review') {
+      nextAction = `Revise ${pendingReviewCount} resultado(s) pendente(s) na aba Resultados a validar da Central Competitiva.`;
+    } else if (firstWarningStage.id === 'approved_tags') {
+      nextAction = 'Aprove ao menos uma Brawl Tag de jogador ativo para alimentar o ciclo automático.';
+    }
+  }
+
+  return {
+    status,
+    approvedPlayersCount,
+    excludedAdminOnlyCount,
+    pendingTagApprovalsCount,
+    storedBattlesCount,
+    pendingReviewCount,
+    lastSuccessAt: status.lastSuccessAt,
+    failedStage,
+    failedStageLabel,
+    nextAction,
+    stages,
+  };
+}
+

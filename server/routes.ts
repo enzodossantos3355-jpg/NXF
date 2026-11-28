@@ -19,6 +19,7 @@ import {
   type UserRole,
 } from './permissions.ts';
 import {
+  getBrawlAutomationPipeline,
   getBrawlSyncStatus,
   getCompetitiveAnalyticsSummary,
   lookupBrawlPlayerByTag,
@@ -52,6 +53,19 @@ import {
 import { authenticateProfileByPassword } from './profileAuthService.ts';
 import { endTeamMembership, upsertTeamMembership } from './rosterService.ts';
 import { assignUserRole, updatePrimaryAdminRole } from './adminGovernanceService.ts';
+import {
+  archiveTeam,
+  cancelPendingInvitation,
+  createApprovedMember,
+  deleteTeamSafely,
+  inspectTeamDeletionImpact,
+  removeActiveMember,
+} from './memberAdminService.ts';
+import { submitRecruitmentApplication } from './recruitmentService.ts';
+import {
+  dispatchNotifications,
+  listEligibleNotificationRecipients,
+} from './notificationService.ts';
 
 function timingSafeSecretEquals(provided: string, expected: string): boolean {
   const a = Buffer.from(provided, 'utf8');
@@ -608,6 +622,92 @@ export function createApiRouter() {
     }
   );
 
+  // Cadastro direto de integrante já aprovado (fluxo seguro Auth + Firestore)
+  router.post(
+    '/admin/members/pre-approve',
+    requireAuth,
+    requireCapability((c) => c.isPrimaryAdmin || c.permissions.includes('users.manage')),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { auth, db } = getAdminServices();
+      if (!auth || !db) {
+        res.status(503).json({ ok: false, error: 'Firebase Admin SDK indisponível.' });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        fullName?: string;
+        displayName?: string;
+        email?: string;
+        code?: string;
+        brawlTag?: string;
+        role?: UserRole;
+        delegatedPermissions?: string[];
+        teamId?: string;
+        roleInTeam?: 'manager' | 'coach' | 'starter' | 'reserve' | 'analyst' | 'none';
+      };
+
+      const result = await createApprovedMember(
+        db,
+        auth,
+        {
+          uid: req.authContext!.uid,
+          displayName: req.authContext!.userDoc?.displayName || req.authContext!.uid,
+          capabilities: req.authContext!.capabilities,
+        },
+        {
+          fullName: String(body.fullName || ''),
+          displayName: String(body.displayName || ''),
+          email: body.email,
+          code: body.code,
+          brawlTag: body.brawlTag,
+          role: body.role as UserRole,
+          delegatedPermissions: body.delegatedPermissions,
+          teamId: body.teamId,
+          roleInTeam: body.roleInTeam,
+        }
+      );
+
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, error: result.error });
+        return;
+      }
+
+      res.status(201).json(result);
+    }
+  );
+
+  // Remoção segura de integrante ativo preservando histórico de partidas, treinos e auditoria
+  router.post(
+    '/admin/members/:uid/remove',
+    requireAuth,
+    requireCapability((c) => c.isPrimaryAdmin || c.permissions.includes('users.manage')),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { auth, db } = getAdminServices();
+      if (!auth || !db) {
+        res.status(503).json({ ok: false, error: 'Firebase Admin SDK indisponível.' });
+        return;
+      }
+
+      const result = await removeActiveMember(
+        db,
+        auth,
+        {
+          uid: req.authContext!.uid,
+          displayName: req.authContext!.userDoc?.displayName || req.authContext!.uid,
+          capabilities: req.authContext!.capabilities,
+        },
+        req.params.uid
+      );
+
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, error: result.error, code: result.code });
+        return;
+      }
+
+      res.json(result);
+    }
+  );
+
   router.post(
     '/admin/settings',
     requireAuth,
@@ -974,6 +1074,153 @@ export function createApiRouter() {
     }
   );
 
+  // Cancelamento de convite pendente (invalida definitivamente seu uso)
+  router.post(
+    '/invitations/:id/cancel',
+    requireAuth,
+    requireCapability((c) => c.isAnyAdmin || c.permissions.includes('users.invite')),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { db } = getAdminServices();
+      if (!db) {
+        res.status(503).json({ ok: false, error: 'Firebase Admin SDK indisponível.' });
+        return;
+      }
+
+      const result = await cancelPendingInvitation(
+        db,
+        {
+          uid: req.authContext!.uid,
+          displayName: req.authContext!.userDoc?.displayName || req.authContext!.uid,
+          capabilities: req.authContext!.capabilities,
+        },
+        req.params.id
+      );
+
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, error: result.error });
+        return;
+      }
+
+      res.json(result);
+    }
+  );
+
+  // Ciclo de vida seguro de equipes: inspeção de vínculos, arquivamento e exclusão protegida
+  router.get(
+    '/teams/:teamId/delete-impact',
+    requireAuth,
+    requireCapability((c) => c.isPrimaryAdmin || c.permissions.includes('teams.manage')),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { db } = getAdminServices();
+      if (!db) {
+        res.status(503).json({ ok: false, error: 'Firebase Admin SDK indisponível.' });
+        return;
+      }
+      const result = await inspectTeamDeletionImpact(db, req.params.teamId);
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, error: result.error });
+        return;
+      }
+      res.json({ ok: true, impact: result.impact });
+    }
+  );
+
+  router.post(
+    '/teams/:teamId/archive',
+    requireAuth,
+    requireCapability((c) => c.isPrimaryAdmin || c.permissions.includes('teams.manage')),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { db } = getAdminServices();
+      if (!db) {
+        res.status(503).json({ ok: false, error: 'Firebase Admin SDK indisponível.' });
+        return;
+      }
+      const result = await archiveTeam(
+        db,
+        {
+          uid: req.authContext!.uid,
+          displayName: req.authContext!.userDoc?.displayName || req.authContext!.uid,
+          capabilities: req.authContext!.capabilities,
+        },
+        req.params.teamId
+      );
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, error: result.error, code: result.code });
+        return;
+      }
+      res.json(result);
+    }
+  );
+
+  router.delete(
+    '/teams/:teamId',
+    requireAuth,
+    requireCapability((c) => c.isPrimaryAdmin || c.permissions.includes('teams.manage')),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { db } = getAdminServices();
+      if (!db) {
+        res.status(503).json({ ok: false, error: 'Firebase Admin SDK indisponível.' });
+        return;
+      }
+      const result = await deleteTeamSafely(
+        db,
+        {
+          uid: req.authContext!.uid,
+          displayName: req.authContext!.userDoc?.displayName || req.authContext!.uid,
+          capabilities: req.authContext!.capabilities,
+        },
+        req.params.teamId
+      );
+      if (!result.ok) {
+        res
+          .status(result.status)
+          .json({ ok: false, error: result.error, code: result.code, impact: result.impact });
+        return;
+      }
+      res.json(result);
+    }
+  );
+
+  // Recrutamento: submissão validada no backend com os 6 campos obrigatórios + Tag obrigatória
+  router.post(
+    '/recruitment/apply',
+    requireAuth,
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { db } = getAdminServices();
+      if (!db) {
+        res.status(503).json({ ok: false, error: 'Firebase Admin SDK indisponível.' });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        vacancyId?: string;
+        nick?: string;
+        email?: string;
+        brawlTag?: string;
+        competitiveExperience?: string;
+        trainingAvailability?: string;
+        motivation?: string;
+      };
+
+      const result = await submitRecruitmentApplication(
+        db,
+        {
+          uid: req.authContext!.uid,
+          email: req.authContext!.token.email,
+          displayName: req.authContext!.userDoc?.displayName,
+        },
+        body
+      );
+
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, error: result.error });
+        return;
+      }
+
+      res.status(201).json(result);
+    }
+  );
+
   // ---------------------------------------------------------------------------
   // Team Roster Memberships (Transactional + Atomic users.teamIds Sync)
   // ---------------------------------------------------------------------------
@@ -1064,8 +1311,33 @@ export function createApiRouter() {
   );
 
   // ---------------------------------------------------------------------------
-  // Notifications (Backend-dispatched)
+  // Notifications (Role-Scoped Eligible Recipients + Deduplicated Dispatch)
   // ---------------------------------------------------------------------------
+  router.get(
+    '/notifications/eligible-recipients',
+    requireAuth,
+    requireCapability((c) => c.isAnyAdmin || c.isManager || c.isCoach),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { db } = getAdminServices();
+      if (!db) {
+        res.status(503).json({ ok: false, error: 'Firebase Admin SDK indisponível.' });
+        return;
+      }
+
+      const recipients = await listEligibleNotificationRecipients(db, {
+        uid: req.authContext!.uid,
+        displayName: req.authContext!.userDoc?.displayName || req.authContext!.uid,
+        capabilities: req.authContext!.capabilities,
+      });
+
+      res.json({
+        ok: true,
+        scope: req.authContext!.capabilities.isAnyAdmin ? 'organization' : 'managed_teams',
+        recipients,
+      });
+    }
+  );
+
   router.post(
     '/notifications/send',
     requireAuth,
@@ -1078,51 +1350,36 @@ export function createApiRouter() {
       }
 
       const body = (req.body || {}) as {
+        recipientUids?: string[];
         recipientUid?: string;
         title?: string;
         body?: string;
         category?: 'system' | 'training' | 'match' | 'recruitment' | 'admin';
         targetRoute?: string;
+        dispatchKey?: string;
       };
 
-      const recipientUid = String(body.recipientUid || '').trim();
-      const title = String(body.title || '').trim().slice(0, 120);
-      const msgBody = String(body.body || '').trim().slice(0, 500);
-      const category = body.category || 'system';
+      const result = await dispatchNotifications(
+        db,
+        {
+          uid: req.authContext!.uid,
+          displayName: req.authContext!.userDoc?.displayName || req.authContext!.uid,
+          capabilities: req.authContext!.capabilities,
+        },
+        body
+      );
 
-      if (!isValidId(recipientUid) || title.length < 1 || msgBody.length < 1) {
-        res.status(400).json({ ok: false, error: 'Dados da notificação inválidos.' });
+      if (!result.ok) {
+        res.status(result.status).json(result);
         return;
       }
 
-      const now = FieldValue.serverTimestamp();
-      const notifRef = db.collection('notifications').doc();
-      await notifRef.set({
-        recipientUid,
-        title,
-        body: msgBody,
-        category,
-        ...(body.targetRoute ? { targetRoute: String(body.targetRoute).slice(0, 200) } : {}),
-        read: false,
-        createdAt: now,
-      });
-
-      await db.collection('auditLogs').add({
-        actorUid: req.authContext!.uid,
-        actorLabel: req.authContext!.userDoc?.displayName || req.authContext!.uid,
-        action: 'SEND_NOTIFICATION',
-        entityType: 'notifications',
-        entityId: notifRef.id,
-        summary: `Notificação "${title}" enviada para ${recipientUid}.`,
-        createdAt: now,
-      });
-
-      res.status(201).json({ ok: true, id: notifRef.id });
+      res.status(result.status).json(result);
     }
   );
 
   // ---------------------------------------------------------------------------
-  // Brawl Stars API (Render Starter Backend + 6h Scheduler)
+  // Brawl Stars API (Render Starter Backend + 6h Scheduler + Full Pipeline)
   // ---------------------------------------------------------------------------
   router.get(
     '/brawl/status',
@@ -1130,6 +1387,16 @@ export function createApiRouter() {
     async (_req: AuthenticatedRequest, res: Response) => {
       const status = await getBrawlSyncStatus();
       res.json({ ok: true, ...status });
+    }
+  );
+
+  router.get(
+    '/brawl/pipeline',
+    requireAuth,
+    requireCapability((c) => c.isAnyAdmin || c.canAccessSystem || c.canManageCompetitive),
+    async (_req: AuthenticatedRequest, res: Response) => {
+      const pipeline = await getBrawlAutomationPipeline();
+      res.json({ ok: true, ...pipeline });
     }
   );
 

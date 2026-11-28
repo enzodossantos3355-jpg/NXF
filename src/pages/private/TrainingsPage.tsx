@@ -1,5 +1,5 @@
-import React, { useEffect, useState } from 'react';
-import { CalendarClock, Check, X } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { CalendarClock, Check, Clock, Plus, X } from 'lucide-react';
 import {
   addDoc,
   collection,
@@ -16,41 +16,101 @@ import {
 import { db, handleFirestoreError, OperationType } from '../../lib/firebase';
 import { useAuth } from '../../context/AuthContext';
 import { formatFirestoreDate } from '../../lib/permissions';
-import { EmptyState } from '../../components/common/StateViews';
+import { EmptyState, LoadingSkeleton } from '../../components/common/StateViews';
+import {
+  AdminFeedbackBanner,
+  AdminPageHeader,
+} from '../../components/common/AdminUi';
 import type { Attendance, Team, Training } from '../../types/nxf';
+
+const PLAYER_STATUS_LABELS: Record<Attendance['playerStatus'], string> = {
+  pending: 'Pendente',
+  confirmed: 'Confirmado',
+  declined: 'Ausência justificada',
+};
+
+const COACH_STATUS_LABELS: Record<Attendance['coachVerifiedStatus'], string> = {
+  unmarked: 'Não registrado',
+  present: 'Presente',
+  absent: 'Falta',
+  justified: 'Justificada',
+};
+
+function toMillis(ts: unknown): number {
+  if (!ts) return 0;
+  if (typeof ts === 'number') return ts;
+  if (ts instanceof Date) return ts.getTime();
+  if (typeof ts === 'object' && 'toMillis' in ts && typeof (ts as { toMillis: unknown }).toMillis === 'function') {
+    return (ts as { toMillis: () => number }).toMillis();
+  }
+  if (typeof ts === 'object' && 'seconds' in ts && typeof (ts as { seconds: unknown }).seconds === 'number') {
+    return (ts as { seconds: number }).seconds * 1000;
+  }
+  return 0;
+}
 
 export function TrainingsPage() {
   const { firebaseUser, publicProfile, userDoc, capabilities } = useAuth();
   const [teams, setTeams] = useState<Team[]>([]);
   const [trainings, setTrainings] = useState<Training[]>([]);
   const [attendanceMap, setAttendanceMap] = useState<Record<string, Attendance[]>>({});
+  const [loading, setLoading] = useState(true);
 
+  const [filterTeamId, setFilterTeamId] = useState('all');
+  const [showScheduleForm, setShowScheduleForm] = useState(false);
+
+  // Formulário: Agendar treino (equipe, data, horário, duração, título e objetivo)
   const [teamId, setTeamId] = useState('');
   const [title, setTitle] = useState('');
   const [objectives, setObjectives] = useState('');
-  const [dateStr, setDateStr] = useState('');
-  const [justification, setJustification] = useState('');
+  const [datePart, setDatePart] = useState('');
+  const [timePart, setTimePart] = useState('20:00');
+  const [durationMinutes, setDurationMinutes] = useState(90);
+  const [scheduling, setScheduling] = useState(false);
+
+  // Estado de justificativa isolado por treino
+  const [justificationByTraining, setJustificationByTraining] = useState<Record<string, string>>({});
   const [feedback, setFeedback] = useState('');
+  const [errorMsg, setErrorMsg] = useState('');
+
+  const canManageTrainings =
+    capabilities.isPrimaryAdmin ||
+    capabilities.permissions.includes('teams.manage') ||
+    capabilities.permissions.includes('trainings.manage') ||
+    capabilities.isManager ||
+    capabilities.isCoach;
+
+  const canListAllTrainings =
+    capabilities.isAnyAdmin ||
+    capabilities.permissions.includes('teams.manage') ||
+    capabilities.permissions.includes('trainings.manage');
 
   useEffect(() => {
     if (!firebaseUser) return;
+    setLoading(true);
+
     const u1 = onSnapshot(
       collection(db, 'teams'),
       (s) => {
-        const list = s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Team, 'id'>) }));
+        const list = s.docs
+          .map((d) => ({ id: d.id, ...(d.data() as Omit<Team, 'id'>) }))
+          .filter((t) => t.active !== false);
         setTeams(list);
-        if (!teamId && list.length > 0) setTeamId(list[0].id);
+        setTeamId((prev) => prev || list[0]?.id || '');
       },
       () => {}
     );
 
     const scopedTeamIds = capabilities.teamIds.slice(0, 10);
     let u2 = () => {};
-    if (capabilities.isAnyAdmin) {
+    if (canListAllTrainings) {
       u2 = onSnapshot(
         query(collection(db, 'trainings'), orderBy('scheduledAt', 'desc')),
-        (s) => setTrainings(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Training, 'id'>) }))),
-        () => {}
+        (s) => {
+          setTrainings(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Training, 'id'>) })));
+          setLoading(false);
+        },
+        () => setLoading(false)
       );
     } else if (scopedTeamIds.length > 0) {
       u2 = onSnapshot(
@@ -59,19 +119,24 @@ export function TrainingsPage() {
           where('teamId', 'in', scopedTeamIds),
           orderBy('scheduledAt', 'desc')
         ),
-        (s) => setTrainings(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Training, 'id'>) }))),
-        () => {}
+        (s) => {
+          setTrainings(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Training, 'id'>) })));
+          setLoading(false);
+        },
+        () => setLoading(false)
       );
+    } else {
+      setTrainings([]);
+      setLoading(false);
     }
 
-    let u3 = () => {};
-    const attQuery = capabilities.isAnyAdmin
+    const attQuery = canListAllTrainings
       ? collection(db, 'attendance')
       : (capabilities.isManager || capabilities.isCoach) && scopedTeamIds.length > 0
         ? query(collection(db, 'attendance'), where('teamId', 'in', scopedTeamIds))
         : query(collection(db, 'attendance'), where('uid', '==', firebaseUser.uid));
 
-    u3 = onSnapshot(
+    const u3 = onSnapshot(
       attQuery,
       (s) => {
         const grouped: Record<string, Attendance[]> = {};
@@ -90,20 +155,71 @@ export function TrainingsPage() {
       u2();
       u3();
     };
-  }, [firebaseUser, capabilities.isAnyAdmin, capabilities.isManager, capabilities.isCoach, capabilities.teamIds, teamId]);
+  }, [
+    firebaseUser,
+    canListAllTrainings,
+    capabilities.isManager,
+    capabilities.isCoach,
+    capabilities.teamIds,
+  ]);
+
+  // Equipes permitidas no seletor de agendamento
+  const schedulableTeams = useMemo(() => {
+    if (canListAllTrainings) return teams;
+    const allowed = new Set(capabilities.teamIds);
+    return teams.filter((t) => allowed.has(t.id));
+  }, [canListAllTrainings, capabilities.teamIds, teams]);
+
+  useEffect(() => {
+    if (schedulableTeams.length > 0 && !schedulableTeams.some((t) => t.id === teamId)) {
+      setTeamId(schedulableTeams[0].id);
+    }
+  }, [schedulableTeams, teamId]);
+
+  const filteredTrainings = useMemo(() => {
+    if (filterTeamId === 'all') return trainings;
+    return trainings.filter((tr) => tr.teamId === filterTeamId);
+  }, [filterTeamId, trainings]);
+
+  const { upcomingTrainings, pastTrainings } = useMemo(() => {
+    const now = Date.now() - 2 * 3600 * 1000; // tolerância de 2h para sessão em andamento
+    const upcoming: Training[] = [];
+    const past: Training[] = [];
+    for (const tr of filteredTrainings) {
+      const ms = toMillis(tr.scheduledAt);
+      if (ms >= now && tr.status !== 'completed' && tr.status !== 'cancelled') {
+        upcoming.push(tr);
+      } else {
+        past.push(tr);
+      }
+    }
+    upcoming.sort((a, b) => toMillis(a.scheduledAt) - toMillis(b.scheduledAt));
+    past.sort((a, b) => toMillis(b.scheduledAt) - toMillis(a.scheduledAt));
+    return { upcomingTrainings: upcoming, pastTrainings: past };
+  }, [filteredTrainings]);
 
   const handleScheduleTraining = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!firebaseUser || !teamId || !title.trim() || !dateStr) return;
+    if (!firebaseUser || !teamId || !title.trim() || !datePart || !timePart) return;
+    setErrorMsg('');
+    setFeedback('');
+
+    const combined = new Date(`${datePart}T${timePart}`);
+    if (Number.isNaN(combined.getTime())) {
+      setErrorMsg('Informe uma data e horário válidos para a sessão.');
+      return;
+    }
+
     const teamObj = teams.find((t) => t.id === teamId);
+    setScheduling(true);
     try {
       await addDoc(collection(db, 'trainings'), {
         teamId,
         teamName: teamObj?.name || teamId,
         title: title.trim().slice(0, 100),
         objectives: objectives.trim().slice(0, 1500),
-        scheduledAt: Timestamp.fromDate(new Date(dateStr)),
-        durationMinutes: 90,
+        scheduledAt: Timestamp.fromDate(combined),
+        durationMinutes: Math.max(15, Math.min(360, Number(durationMinutes) || 90)),
         status: 'scheduled',
         createdBy: firebaseUser.uid,
         createdAt: serverTimestamp(),
@@ -111,9 +227,15 @@ export function TrainingsPage() {
       });
       setTitle('');
       setObjectives('');
-      setFeedback('Treino agendado com sucesso.');
+      setDatePart('');
+      setTimePart('20:00');
+      setShowScheduleForm(false);
+      setFeedback(`Treino agendado para ${teamObj?.name || teamId}.`);
     } catch (err) {
+      setErrorMsg('Não foi possível agendar o treinamento. Verifique suas permissões na equipe.');
       handleFirestoreError(err, OperationType.CREATE, 'trainings');
+    } finally {
+      setScheduling(false);
     }
   };
 
@@ -122,12 +244,14 @@ export function TrainingsPage() {
     status: 'confirmed' | 'declined'
   ) => {
     if (!firebaseUser) return;
+    setErrorMsg('');
     const docId = `${training.id}_${firebaseUser.uid}`;
     const existingAtt = (attendanceMap[training.id] || []).find(
       (a) => a.uid === firebaseUser.uid
     );
     const cleanNick = (publicProfile?.nickname || userDoc?.displayName || 'Jogador').slice(0, 32);
-    const cleanJustification = status === 'declined' ? justification.slice(0, 400) : '';
+    const rawJust = justificationByTraining[training.id] || '';
+    const cleanJustification = status === 'declined' ? rawJust.trim().slice(0, 400) : '';
 
     try {
       if (existingAtt) {
@@ -149,13 +273,14 @@ export function TrainingsPage() {
           updatedAt: serverTimestamp(),
         });
       }
-      setJustification('');
+      setJustificationByTraining((prev) => ({ ...prev, [training.id]: '' }));
       setFeedback(
         status === 'confirmed'
-          ? 'Presença confirmada para o treino.'
-          : 'Ausência justificada registrada.'
+          ? `Presença confirmada para "${training.title}".`
+          : `Ausência justificada registrada para "${training.title}".`
       );
     } catch (err) {
+      setErrorMsg('Não foi possível registrar sua resposta de presença.');
       handleFirestoreError(err, OperationType.WRITE, `attendance/${docId}`);
     }
   };
@@ -165,180 +290,387 @@ export function TrainingsPage() {
     status: 'present' | 'absent' | 'justified'
   ) => {
     if (!firebaseUser) return;
+    setErrorMsg('');
     try {
       await updateDoc(doc(db, 'attendance', att.id), {
         coachVerifiedStatus: status,
         verifiedBy: firebaseUser.uid,
         updatedAt: serverTimestamp(),
       });
-      setFeedback(`Presença de ${att.nickname || att.uid} registrada como ${status}.`);
+      setFeedback(
+        `Presença de ${att.nickname || att.uid} marcada como ${COACH_STATUS_LABELS[status]}.`
+      );
     } catch (err) {
+      setErrorMsg('Não foi possível atualizar a chamada do técnico.');
       handleFirestoreError(err, OperationType.UPDATE, `attendance/${att.id}`);
     }
   };
 
-  return (
-    <div className="space-y-8">
-      <div className="border-b border-white/8 pb-4">
-        <h1 className="font-display text-3xl font-bold text-white">Treinamentos</h1>
-        <p className="text-xs text-[#A1A1AA]">
-          Agendamento, objetivos da sessão, confirmação de presença pelos jogadores e registro real pelo técnico.
-        </p>
-      </div>
+  const renderTrainingCard = (tr: Training, isUpcoming: boolean) => {
+    const list = attendanceMap[tr.id] || [];
+    const myAttendance = firebaseUser
+      ? list.find((a) => a.uid === firebaseUser.uid)
+      : undefined;
+    const confirmedCount = list.filter((a) => a.playerStatus === 'confirmed').length;
 
-      {feedback && (
-        <div className="p-3 bg-[#15151A] border border-[#DC172B]/50 rounded text-xs text-white">
-          {feedback}
-        </div>
-      )}
+    return (
+      <article
+        key={tr.id}
+        className={`bg-[#15151A] border rounded-lg p-5 space-y-4 ${
+          isUpcoming ? 'border-white/12' : 'border-white/6 opacity-85'
+        }`}
+      >
+        <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
+          <div className="space-y-1.5 min-w-0">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-semibold text-[#EF3340]">{tr.teamName || tr.teamId}</span>
+              <span className="text-[#71717A]">·</span>
+              <span className="font-mono-tabular text-[#E4E4E7]">
+                {formatFirestoreDate(tr.scheduledAt)}
+              </span>
+              {tr.durationMinutes ? (
+                <>
+                  <span className="text-[#71717A]">·</span>
+                  <span className="inline-flex items-center gap-1 text-[#A1A1AA] font-mono-tabular">
+                    <Clock className="w-3 h-3" /> {tr.durationMinutes} min
+                  </span>
+                </>
+              ) : null}
+              <span className="text-[#71717A]">·</span>
+              <span className="font-mono-tabular text-[#A1A1AA]">
+                {confirmedCount} confirmado(s)
+              </span>
+            </div>
+            <h3 className="text-lg font-bold text-white">{tr.title}</h3>
+            {tr.objectives && (
+              <p className="text-xs text-[#A1A1AA] leading-relaxed whitespace-pre-line">
+                {tr.objectives}
+              </p>
+            )}
+            {myAttendance && (
+              <p className="text-xs text-[#E4E4E7]">
+                Sua resposta:{' '}
+                <strong className="text-white">
+                  {PLAYER_STATUS_LABELS[myAttendance.playerStatus]}
+                </strong>
+                {myAttendance.coachVerifiedStatus !== 'unmarked' && (
+                  <span className="text-[#A1A1AA]">
+                    {' '}
+                    · Chamada técnica: {COACH_STATUS_LABELS[myAttendance.coachVerifiedStatus]}
+                  </span>
+                )}
+              </p>
+            )}
+          </div>
 
-      {(capabilities.isCoach || capabilities.isManager || capabilities.isPrimaryAdmin) &&
-        teams.length > 0 && (
-          <form
-            onSubmit={handleScheduleTraining}
-            className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-4"
-          >
-            <h2 className="text-base font-bold text-white flex items-center gap-2">
-              <CalendarClock className="w-4 h-4 text-[#EF3340]" /> Agendar Treinamento
-            </h2>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <select
-                value={teamId}
-                onChange={(e) => setTeamId(e.target.value)}
-                className="bg-[#0D0D10] border border-white/12 rounded px-3 py-2 text-xs text-white"
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2 shrink-0">
+            <input
+              type="text"
+              value={justificationByTraining[tr.id] || ''}
+              onChange={(e) =>
+                setJustificationByTraining((prev) => ({ ...prev, [tr.id]: e.target.value }))
+              }
+              placeholder="Justificativa (se ausente)"
+              className="min-h-[40px] bg-[#0D0D10] border border-white/10 rounded-md px-3 text-xs text-white placeholder:text-[#71717A]"
+            />
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void handlePlayerConfirmation(tr, 'confirmed')}
+                className="inline-flex items-center gap-1.5 px-3 min-h-[40px] bg-[#202027] hover:bg-emerald-600/80 border border-white/10 text-xs font-semibold text-white rounded-md transition-colors"
               >
-                {teams.map((t) => (
-                  <option key={t.id} value={t.id}>
-                    {t.name}
-                  </option>
-                ))}
-              </select>
+                <Check className="w-3.5 h-3.5 text-emerald-400" />
+                Confirmar
+              </button>
+              <button
+                type="button"
+                onClick={() => void handlePlayerConfirmation(tr, 'declined')}
+                className="inline-flex items-center gap-1.5 px-3 min-h-[40px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-xs font-medium text-[#A1A1AA] hover:text-white rounded-md transition-colors"
+              >
+                <X className="w-3.5 h-3.5" />
+                Ausência
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {list.length > 0 && (
+          <div className="border-t border-white/8 pt-3 space-y-2">
+            <p className="text-xs font-semibold text-[#A1A1AA]">
+              Lista de presença ({list.length})
+            </p>
+            <div className="space-y-1.5">
+              {list.map((att) => (
+                <div
+                  key={att.id}
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs bg-[#0D0D10] border border-white/6 rounded-md px-3 py-2.5"
+                >
+                  <div className="space-y-0.5">
+                    <span className="font-semibold text-white">{att.nickname || att.uid}</span>
+                    <span className="text-[#A1A1AA]">
+                      {' '}
+                      · Jogador: {PLAYER_STATUS_LABELS[att.playerStatus]} · Técnico:{' '}
+                      <strong className="text-[#E4E4E7]">
+                        {COACH_STATUS_LABELS[att.coachVerifiedStatus]}
+                      </strong>
+                    </span>
+                    {att.justification && (
+                      <p className="text-[11px] text-[#71717A]">
+                        Justificativa: "{att.justification}"
+                      </p>
+                    )}
+                  </div>
+                  {canManageTrainings && (
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {(['present', 'absent', 'justified'] as const).map((st) => (
+                        <button
+                          key={st}
+                          type="button"
+                          onClick={() => void handleCoachMarkAttendance(att, st)}
+                          className={`px-2.5 min-h-[34px] rounded text-[11px] font-medium transition-colors ${
+                            att.coachVerifiedStatus === st
+                              ? 'bg-[#DC172B] text-white'
+                              : 'bg-[#202027] hover:bg-[#2B2B35] text-[#E4E4E7]'
+                          }`}
+                        >
+                          {COACH_STATUS_LABELS[st]}
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </article>
+    );
+  };
+
+  return (
+    <div className="space-y-6">
+      <AdminPageHeader
+        groupLabel="Operação"
+        title="Agenda de Treinos"
+        description="Consulte as próximas sessões por equipe, confirme sua participação e registre a chamada técnica real."
+        actions={
+          canManageTrainings && schedulableTeams.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => setShowScheduleForm((prev) => !prev)}
+              className="inline-flex items-center gap-2 px-4 min-h-[44px] sm:min-h-[40px] rounded-md bg-[#DC172B] hover:bg-[#EF3340] text-xs font-semibold text-white transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+              Agendar treino
+            </button>
+          ) : null
+        }
+      />
+
+      <AdminFeedbackBanner tone="success" message={feedback} onDismiss={() => setFeedback('')} />
+      <AdminFeedbackBanner tone="error" message={errorMsg} onDismiss={() => setErrorMsg('')} />
+
+      {/* Formulário sob demanda: Agendar treino */}
+      {showScheduleForm && canManageTrainings && schedulableTeams.length > 0 && (
+        <section className="bg-[#15151A] border border-white/12 rounded-lg p-5 space-y-4">
+          <div className="flex items-center justify-between gap-3 border-b border-white/8 pb-3">
+            <div className="flex items-center gap-2">
+              <CalendarClock className="w-4 h-4 text-[#EF3340]" />
+              <h2 className="text-base font-bold text-white">Agendar treino</h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowScheduleForm(false)}
+              aria-label="Fechar formulário de agendamento"
+              className="p-2 text-[#A1A1AA] hover:text-white"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <form onSubmit={handleScheduleTraining} className="space-y-4">
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-[#E4E4E7]">Equipe</span>
+                <select
+                  value={teamId}
+                  onChange={(e) => setTeamId(e.target.value)}
+                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 text-xs text-white"
+                >
+                  {schedulableTeams.map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-[#E4E4E7]">Data</span>
+                <input
+                  type="date"
+                  required
+                  value={datePart}
+                  onChange={(e) => setDatePart(e.target.value)}
+                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 text-xs font-mono-tabular text-white"
+                />
+              </label>
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-[#E4E4E7]">Horário</span>
+                <input
+                  type="time"
+                  required
+                  value={timePart}
+                  onChange={(e) => setTimePart(e.target.value)}
+                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 text-xs font-mono-tabular text-white"
+                />
+              </label>
+
+              <label className="block space-y-1.5">
+                <span className="text-xs font-medium text-[#E4E4E7]">Duração (min)</span>
+                <input
+                  type="number"
+                  min={15}
+                  max={360}
+                  step={15}
+                  value={durationMinutes}
+                  onChange={(e) => setDurationMinutes(Number(e.target.value))}
+                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 text-xs font-mono-tabular text-white"
+                />
+              </label>
+            </div>
+
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-[#E4E4E7]">Título da sessão</span>
               <input
                 type="text"
                 required
                 minLength={3}
+                maxLength={100}
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
-                placeholder="Título (ex.: Scrim MD5 Zona Estratégica)"
-                className="bg-[#0D0D10] border border-white/12 rounded px-3 py-2 text-sm text-white"
+                placeholder="Ex.: Scrim MD5 — Zona Estratégica e Draft"
+                className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 text-sm text-white"
               />
-              <input
-                type="datetime-local"
-                required
-                value={dateStr}
-                onChange={(e) => setDateStr(e.target.value)}
-                className="bg-[#0D0D10] border border-white/12 rounded px-3 py-2 text-xs text-white"
-              />
-            </div>
-            <textarea
-              rows={2}
-              value={objectives}
-              onChange={(e) => setObjectives(e.target.value)}
-              placeholder="Objetivos táticos da sessão..."
-              className="w-full bg-[#0D0D10] border border-white/12 rounded px-3 py-2 text-sm text-white"
-            />
-            <button
-              type="submit"
-              className="px-4 py-2 bg-[#DC172B] hover:bg-[#EF3340] text-xs font-semibold text-white rounded"
-            >
-              Agendar sessão
-            </button>
-          </form>
-        )}
+            </label>
 
-      <div className="space-y-4">
-        {trainings.length === 0 ? (
-          <EmptyState
-            title="Nenhum treinamento agendado"
-            description="Treinos agendados para sua equipe aparecerão aqui para confirmação de presença."
-          />
-        ) : (
-          trainings.map((tr) => {
-            const list = attendanceMap[tr.id] || [];
-            return (
-              <div
-                key={tr.id}
-                className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-4"
+            <label className="block space-y-1.5">
+              <span className="text-xs font-medium text-[#E4E4E7]">Objetivo do treino</span>
+              <textarea
+                rows={2}
+                maxLength={1500}
+                value={objectives}
+                onChange={(e) => setObjectives(e.target.value)}
+                placeholder="Mapas priorizados, composições de teste e metas da sessão..."
+                className="w-full bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm text-white"
+              />
+            </label>
+
+            <div className="flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setShowScheduleForm(false)}
+                className="px-4 min-h-[42px] bg-[#202027] text-xs font-medium text-[#A1A1AA] hover:text-white rounded-md"
               >
-                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                  <div>
-                    <p className="text-xs text-[#EF3340] font-medium">
-                      {tr.teamName || tr.teamId} · {formatFirestoreDate(tr.scheduledAt)}
-                    </p>
-                    <h3 className="text-lg font-bold text-white">{tr.title}</h3>
-                    {tr.objectives && (
-                      <p className="text-xs text-[#A1A1AA] mt-1">{tr.objectives}</p>
-                    )}
-                  </div>
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={scheduling}
+                className="px-4 min-h-[42px] bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 text-xs font-semibold text-white rounded-md"
+              >
+                {scheduling ? 'Agendando...' : 'Salvar agendamento'}
+              </button>
+            </div>
+          </form>
+        </section>
+      )}
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <input
-                      type="text"
-                      value={justification}
-                      onChange={(e) => setJustification(e.target.value)}
-                      placeholder="Justificativa (se ausente)"
-                      className="bg-[#0D0D10] border border-white/10 rounded px-2.5 py-1.5 text-xs text-white"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => void handlePlayerConfirmation(tr, 'confirmed')}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-xs font-medium text-white rounded"
-                    >
-                      <Check className="w-3.5 h-3.5 text-[#EF3340]" /> Confirmar
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => void handlePlayerConfirmation(tr, 'declined')}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-xs font-medium text-[#A1A1AA] rounded"
-                    >
-                      <X className="w-3.5 h-3.5" /> Justificar ausência
-                    </button>
-                  </div>
-                </div>
+      {/* Filtro rápido por equipe */}
+      {teams.length > 1 && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setFilterTeamId('all')}
+              className={`px-3 min-h-[36px] rounded text-xs font-medium ${
+                filterTeamId === 'all'
+                  ? 'bg-[#DC172B] text-white'
+                  : 'bg-[#15151A] text-[#A1A1AA] border border-white/8 hover:text-white'
+              }`}
+            >
+              Todas as equipes
+            </button>
+            {teams.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setFilterTeamId(t.id)}
+                className={`px-3 min-h-[36px] rounded text-xs font-medium ${
+                  filterTeamId === t.id
+                    ? 'bg-[#DC172B] text-white'
+                    : 'bg-[#15151A] text-[#A1A1AA] border border-white/8 hover:text-white'
+                }`}
+              >
+                {t.name}
+              </button>
+            ))}
+          </div>
+          <span className="text-xs font-mono-tabular text-[#71717A]">
+            {upcomingTrainings.length} próximo(s) · {pastTrainings.length} anterior(es)
+          </span>
+        </div>
+      )}
 
-                {list.length > 0 && (
-                  <div className="border-t border-white/8 pt-3 space-y-2">
-                    <p className="text-xs font-semibold text-[#A1A1AA]">
-                      Lista de presença ({list.length})
-                    </p>
-                    {list.map((att) => (
-                      <div
-                        key={att.id}
-                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs bg-[#0D0D10] border border-white/6 rounded px-3 py-2"
-                      >
-                        <div>
-                          <span className="font-semibold text-white">{att.nickname || att.uid}</span>
-                          <span className="text-[#A1A1AA]">
-                            {' '}
-                            · Jogador: {att.playerStatus} · Técnico: {att.coachVerifiedStatus}
-                          </span>
-                          {att.justification && (
-                            <span className="text-[#71717A]"> · "{att.justification}"</span>
-                          )}
-                        </div>
-                        {(capabilities.isCoach || capabilities.isManager || capabilities.isPrimaryAdmin) && (
-                          <div className="flex items-center gap-1.5">
-                            {(['present', 'absent', 'justified'] as const).map((st) => (
-                              <button
-                                key={st}
-                                type="button"
-                                onClick={() => void handleCoachMarkAttendance(att, st)}
-                                className="px-2 py-1 rounded bg-[#202027] hover:bg-[#DC172B] text-[11px] text-white"
-                              >
-                                {st === 'present' ? 'Presente' : st === 'absent' ? 'Falta' : 'Justificada'}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                )}
+      {loading ? (
+        <LoadingSkeleton rows={3} />
+      ) : filteredTrainings.length === 0 ? (
+        <EmptyState
+          title="Nenhum treino agendado"
+          description="Quando novas sessões forem marcadas para sua equipe, elas aparecerão aqui para confirmação de presença."
+          action={
+            canManageTrainings && schedulableTeams.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setShowScheduleForm(true)}
+                className="inline-flex items-center gap-2 px-4 min-h-[40px] bg-[#DC172B] hover:bg-[#EF3340] text-xs font-semibold text-white rounded-md"
+              >
+                <Plus className="w-4 h-4" />
+                Agendar treino
+              </button>
+            ) : undefined
+          }
+        />
+      ) : (
+        <div className="space-y-8">
+          <section className="space-y-3">
+            <h2 className="font-display text-xl font-bold text-white">
+              Próximas sessões ({upcomingTrainings.length})
+            </h2>
+            {upcomingTrainings.length === 0 ? (
+              <div className="bg-[#15151A] border border-white/8 rounded-lg p-5 text-xs text-[#A1A1AA]">
+                Nenhuma sessão futura agendada no filtro atual.
               </div>
-            );
-          })
-        )}
-      </div>
+            ) : (
+              <div className="space-y-3">
+                {upcomingTrainings.map((tr) => renderTrainingCard(tr, true))}
+              </div>
+            )}
+          </section>
+
+          {pastTrainings.length > 0 && (
+            <section className="space-y-3">
+              <h2 className="font-display text-lg font-bold text-[#A1A1AA]">
+                Sessões anteriores ({pastTrainings.length})
+              </h2>
+              <div className="space-y-3">
+                {pastTrainings.map((tr) => renderTrainingCard(tr, false))}
+              </div>
+            </section>
+          )}
+        </div>
+      )}
     </div>
   );
 }

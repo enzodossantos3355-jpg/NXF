@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   Award,
@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Eye,
   Lock,
   Plus,
   Radar,
@@ -41,6 +42,7 @@ import {
   ErrorState,
   LoadingSkeleton,
 } from '../../components/common/StateViews';
+import { BrawlPipelinePanel } from '../../components/common/AdminUi';
 import type {
   AdditionalTiebreakerPolicy,
   BrawlerStatSummary,
@@ -204,8 +206,11 @@ export function CompetitiveAdminPage() {
   // Resolução manual de empate por grupo
   const [manualTieOrderByGroup, setManualTieOrderByGroup] = useState<Record<string, string[]>>({});
 
-  // Partida avulsa + filtro da aba Partidas
+  // Partida avulsa + filtro da aba Partidas + detalhe expansível
   const [matchFilter, setMatchFilter] = useState<MatchFilter>('all');
+  const [showStandaloneMatchForm, setShowStandaloneMatchForm] = useState(false);
+  const [selectedMatchId, setSelectedMatchId] = useState<string | null>(null);
+  const [pipelineRefreshSignal, setPipelineRefreshSignal] = useState(0);
   const [mTeamId, setMTeamId] = useState('');
   const [mOpponent, setMOpponent] = useState('');
   const [mTournamentName, setMTournamentName] = useState('');
@@ -780,13 +785,25 @@ export function CompetitiveAdminPage() {
     <div className="space-y-6">
       {/* Cabeçalho & Navegação em 4 Abas */}
       <div className="border-b border-white/8 pb-4 space-y-4">
-        <div className="space-y-1">
-          <h1 className="font-display text-3xl sm:text-4xl font-bold text-white leading-tight">
-            Central Competitiva
-          </h1>
-          <p className="text-sm text-[#A1A1AA]">
-            Gestão de campeonatos, registro de partidas, fila de validação de resultados e inteligência Brawl Stars.
-          </p>
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
+          <div className="space-y-1">
+            <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#71717A]">
+              Operação
+            </p>
+            <h1 className="font-display text-3xl sm:text-4xl font-bold text-white leading-tight">
+              Central Competitiva
+            </h1>
+            <p className="text-sm text-[#A1A1AA]">
+              Gestão de campeonatos, registro de partidas, fila de validação de resultados e inteligência Brawl Stars.
+            </p>
+          </div>
+          <Link
+            to="/painel/treinos"
+            className="self-start sm:self-auto inline-flex items-center gap-2 px-3.5 min-h-[40px] rounded-md bg-[#15151A] hover:bg-[#202027] border border-white/10 text-xs font-semibold text-[#E4E4E7] whitespace-nowrap shrink-0"
+          >
+            <CalendarClock className="w-3.5 h-3.5 text-[#EF3340]" />
+            Agenda de treinos
+          </Link>
         </div>
 
         <div
@@ -1669,18 +1686,28 @@ export function CompetitiveAdminPage() {
       {/* ===================================================================== */}
       {activeTab === 'matches' && (
         <div className="space-y-6">
-          {capabilities.canManageCompetitive && (
+          {capabilities.canManageCompetitive && showStandaloneMatchForm && (
             <form
               onSubmit={handleCreateStandaloneMatch}
-              className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-4"
+              className="bg-[#15151A] border border-white/12 rounded-lg p-5 space-y-4"
             >
-              <div className="border-b border-white/8 pb-3">
-                <h2 className="text-base font-bold text-white flex items-center gap-2">
-                  <Plus className="w-4 h-4 text-[#EF3340]" /> Agendar Confronto Avulso
-                </h2>
-                <p className="text-xs text-[#A1A1AA]">
-                  Cadastre amistosos, treinos oficiais ou partidas em ligas externas fora dos campeonatos internos.
-                </p>
+              <div className="flex items-start justify-between gap-3 border-b border-white/8 pb-3">
+                <div>
+                  <h2 className="text-base font-bold text-white flex items-center gap-2">
+                    <Plus className="w-4 h-4 text-[#EF3340]" /> Agendar partida
+                  </h2>
+                  <p className="text-xs text-[#A1A1AA]">
+                    Cadastre amistosos, treinos oficiais ou partidas em ligas externas fora dos campeonatos internos.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowStandaloneMatchForm(false)}
+                  aria-label="Fechar formulário de partida"
+                  className="p-1.5 text-[#A1A1AA] hover:text-white"
+                >
+                  <X className="w-4 h-4" />
+                </button>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
                 <select
@@ -1726,19 +1753,26 @@ export function CompetitiveAdminPage() {
                   className="min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-2.5 py-2 text-xs text-white"
                 />
               </div>
-              <div className="flex justify-end">
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setShowStandaloneMatchForm(false)}
+                  className="px-4 min-h-[40px] bg-[#202027] text-xs font-medium text-[#A1A1AA] hover:text-white rounded-md"
+                >
+                  Cancelar
+                </button>
                 <button
                   type="submit"
                   disabled={teams.length === 0}
                   className="px-4 min-h-[40px] bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-40 text-xs font-semibold text-white rounded-md"
                 >
-                  Agendar partida avulsa
+                  Salvar agendamento
                 </button>
               </div>
             </form>
           )}
 
-          {/* Lista Unificada de Partidas com Diferenciação Explícita de Estados */}
+          {/* Lista Unificada de Partidas com Ação Principal e Detalhes */}
           <section className="space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div>
@@ -1746,10 +1780,21 @@ export function CompetitiveAdminPage() {
                   Partidas e Registro de Placares ({filteredMatches.length})
                 </h2>
                 <p className="text-xs text-[#A1A1AA]">
-                  Diferenciação direta entre partida encerrada, resultado pendente de validação e resultado validado.
+                  Abra os detalhes de qualquer confronto para conferir jogos da série, lançar placar ou revisar resultados.
                 </p>
               </div>
-              <div className="flex flex-wrap gap-1.5">
+              {capabilities.canManageCompetitive && (
+                <button
+                  type="button"
+                  onClick={() => setShowStandaloneMatchForm((prev) => !prev)}
+                  className="self-start sm:self-auto inline-flex items-center gap-2 px-4 min-h-[42px] bg-[#DC172B] hover:bg-[#EF3340] text-xs font-semibold text-white rounded-md shrink-0"
+                >
+                  <Plus className="w-4 h-4" />
+                  Agendar partida
+                </button>
+              )}
+            </div>
+            <div className="flex flex-wrap gap-1.5">
                 {(
                   [
                     { id: 'all', label: 'Todas' },
@@ -1772,7 +1817,6 @@ export function CompetitiveAdminPage() {
                     {f.label}
                   </button>
                 ))}
-              </div>
             </div>
 
             {filteredMatches.length === 0 ? (
@@ -1785,77 +1829,166 @@ export function CompetitiveAdminPage() {
                 {filteredMatches.map((m) => {
                   const pendingCount = pendingByMatchId.get(m.id) || 0;
                   const stateDesc = classifyMatchResultState(m, pendingCount);
+                  const detailsOpen = selectedMatchId === m.id;
                   return (
                     <div
                       key={m.id}
-                      className="bg-[#15151A] border border-white/8 rounded-lg p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4"
+                      className="bg-[#15151A] border border-white/8 rounded-lg p-4 space-y-3"
                     >
-                      <div className="space-y-1 min-w-0">
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-mono-tabular text-[#A1A1AA]">
-                          <span>
-                            {m.stage === 'groups'
-                              ? `${m.tournamentName || 'Campeonato'} · Grupo ${m.groupName} · Rodada ${m.round ?? 1}`
-                              : m.stage === 'final'
-                                ? `${m.tournamentName || 'Campeonato'} · Grande Final`
-                                : m.stage === 'playoffs'
-                                  ? `${m.tournamentName || 'Campeonato'} · Playoffs ${m.bracketSlot || ''}`
-                                  : m.tournamentName || 'Confronto avulso'}
-                          </span>
-                          <span className="text-[#71717A]">·</span>
-                          <span>{m.format}</span>
-                          <span className="text-[#71717A]">·</span>
-                          <span>{formatFirestoreDate(m.scheduledAt)}</span>
-                          <span className="text-[#71717A]">·</span>
-                          {renderMatchStateLine(m)}
+                      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-mono-tabular text-[#A1A1AA]">
+                            <span>
+                              {m.stage === 'groups'
+                                ? `${m.tournamentName || 'Campeonato'} · Grupo ${m.groupName} · Rodada ${m.round ?? 1}`
+                                : m.stage === 'final'
+                                  ? `${m.tournamentName || 'Campeonato'} · Grande Final`
+                                  : m.stage === 'playoffs'
+                                    ? `${m.tournamentName || 'Campeonato'} · Playoffs ${m.bracketSlot || ''}`
+                                    : m.tournamentName || 'Confronto avulso'}
+                            </span>
+                            <span className="text-[#71717A]">·</span>
+                            <span>{m.format}</span>
+                            <span className="text-[#71717A]">·</span>
+                            <span>{formatFirestoreDate(m.scheduledAt)}</span>
+                            <span className="text-[#71717A]">·</span>
+                            {renderMatchStateLine(m)}
+                          </div>
+                          <p className="text-base font-bold text-white font-mono-tabular">
+                            {m.teamAName || m.teamName} ({m.nxfScore ?? 0}) × ({m.opponentScore ?? 0}){' '}
+                            {m.teamBName || m.opponentName}
+                          </p>
+                          <p className="text-xs text-[#71717A]">{stateDesc.description}</p>
                         </div>
-                        <p className="text-base font-bold text-white font-mono-tabular">
-                          {m.teamAName || m.teamName} ({m.nxfScore ?? 0}) × ({m.opponentScore ?? 0}){' '}
-                          {m.teamBName || m.opponentName}
-                        </p>
-                        <p className="text-xs text-[#71717A]">{stateDesc.description}</p>
-                      </div>
 
-                      <div className="flex flex-wrap items-center gap-2 shrink-0">
-                        {pendingCount > 0 && (
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
                           <button
                             type="button"
-                            onClick={() => setActiveTab('validation')}
-                            className="px-3 min-h-[38px] bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 rounded-md text-xs font-semibold text-amber-300"
+                            onClick={() => setSelectedMatchId(detailsOpen ? null : m.id)}
+                            className="inline-flex items-center gap-1.5 px-3 min-h-[38px] bg-[#0D0D10] hover:bg-[#202027] border border-white/10 rounded-md text-xs font-semibold text-white"
                           >
-                            Validar na fila ({pendingCount})
+                            <Eye className="w-3.5 h-3.5" />
+                            {detailsOpen ? 'Fechar detalhes' : 'Abrir detalhes'}
                           </button>
-                        )}
-                        {capabilities.canManageCompetitive &&
-                        !m.locked &&
-                        m.status !== 'completed' ? (
-                          <>
+                          {pendingCount > 0 && (
                             <button
                               type="button"
-                              disabled={actionBusy}
-                              onClick={() => void handleRecordGame(m, 'teamA')}
-                              className="px-3 min-h-[38px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 rounded-md text-xs font-mono-tabular text-white"
+                              onClick={() => setActiveTab('validation')}
+                              className="px-3 min-h-[38px] bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 rounded-md text-xs font-semibold text-amber-300"
                             >
-                              +1 {m.teamAName || m.teamName}
+                              Revisar resultado ({pendingCount})
                             </button>
-                            <button
-                              type="button"
-                              disabled={actionBusy}
-                              onClick={() => void handleRecordGame(m, 'teamB')}
-                              className="px-3 min-h-[38px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 rounded-md text-xs font-mono-tabular text-white"
-                            >
-                              +1 {m.teamBName || m.opponentName}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={actionBusy}
-                              onClick={() => void handleFinalizeMatch(m)}
-                              className="px-3.5 min-h-[38px] bg-[#DC172B] hover:bg-[#EF3340] rounded-md text-xs font-semibold text-white"
-                            >
-                              Encerrar
-                            </button>
-                          </>
-                        ) : null}
+                          )}
+                          {capabilities.canManageCompetitive &&
+                          !m.locked &&
+                          m.status !== 'completed' ? (
+                            <>
+                              <button
+                                type="button"
+                                disabled={actionBusy}
+                                onClick={() => void handleRecordGame(m, 'teamA')}
+                                className="px-3 min-h-[38px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 rounded-md text-xs font-mono-tabular text-white"
+                              >
+                                +1 {m.teamAName || m.teamName}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={actionBusy}
+                                onClick={() => void handleRecordGame(m, 'teamB')}
+                                className="px-3 min-h-[38px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 rounded-md text-xs font-mono-tabular text-white"
+                              >
+                                +1 {m.teamBName || m.opponentName}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={actionBusy}
+                                onClick={() => void handleFinalizeMatch(m)}
+                                className="px-3.5 min-h-[38px] bg-[#DC172B] hover:bg-[#EF3340] rounded-md text-xs font-semibold text-white"
+                              >
+                                Encerrar
+                              </button>
+                            </>
+                          ) : null}
+                        </div>
                       </div>
+
+                      {detailsOpen && (
+                        <div className="border-t border-white/8 pt-3 bg-[#0D0D10] rounded-md p-3.5 space-y-3 text-xs">
+                          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                            <div>
+                              <p className="text-[11px] text-[#71717A]">Identificador e etapa</p>
+                              <p className="font-mono-tabular text-white break-all">{m.id}</p>
+                              <p className="text-[#A1A1AA]">
+                                {m.stage || 'avulsa'} · {m.format} · {m.locked ? 'Travada' : 'Aberta'}
+                              </p>
+                            </div>
+                            <div>
+                              <p className="text-[11px] text-[#71717A]">Origem e validação</p>
+                              <p className="text-white font-medium">{stateDesc.label}</p>
+                              <p className="text-[#A1A1AA]">
+                                Fonte: {m.resultSource || 'manual'}
+                                {m.winnerTeamId
+                                  ? ` · Vencedor: ${
+                                      m.winnerTeamId === (m.teamAId || m.teamId)
+                                        ? m.teamAName || m.teamName
+                                        : m.teamBName || m.opponentName
+                                    }`
+                                  : ''}
+                              </p>
+                            </div>
+                            <div>
+                              <p className="text-[11px] text-[#71717A]">Fila do Match Tracker</p>
+                              <p className="text-white">
+                                {pendingCount > 0
+                                  ? `${pendingCount} batalha(s) pendente(s) de revisão`
+                                  : 'Sem pendências de validação'}
+                              </p>
+                              {pendingCount > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setActiveTab('validation')}
+                                  className="text-[#EF3340] hover:underline font-semibold mt-0.5"
+                                >
+                                  Ir para Resultados a validar
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {m.games && m.games.length > 0 ? (
+                            <div className="space-y-1.5 border-t border-white/8 pt-2.5">
+                              <p className="text-[11px] font-semibold text-[#A1A1AA]">
+                                Jogos registrados na série ({m.games.length})
+                              </p>
+                              <div className="divide-y divide-white/6">
+                                {m.games.map((g) => (
+                                  <div
+                                    key={`${m.id}-g-${g.gameNumber}`}
+                                    className="py-1.5 flex flex-wrap items-center justify-between gap-2"
+                                  >
+                                    <span className="font-mono-tabular text-white">
+                                      Jogo {g.gameNumber} · {g.mode || 'Modo padrão'} ({g.map || 'Mapa não informado'})
+                                    </span>
+                                    <span className="text-[#A1A1AA]">
+                                      Vencedor:{' '}
+                                      <strong className="text-white">
+                                        {g.winnerSide === 'teamA'
+                                          ? m.teamAName || m.teamName
+                                          : m.teamBName || m.opponentName}
+                                      </strong>{' '}
+                                      ({g.source || 'manual'})
+                                    </span>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          ) : (
+                            <p className="text-[11px] text-[#71717A] border-t border-white/8 pt-2">
+                              Nenhum jogo individual lançado ainda nesta série. Use os botões de placar ou aguarde a coleta do Match Tracker.
+                            </p>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}
@@ -2105,6 +2238,21 @@ export function CompetitiveAdminPage() {
       {/* ===================================================================== */}
       {activeTab === 'intelligence' && (
         <div className="space-y-6">
+          <BrawlPipelinePanel
+            refreshSignal={pipelineRefreshSignal}
+            onTriggerSync={
+              capabilities.canManageCompetitive
+                ? () => {
+                    void handleSyncBrawlNow().finally(() =>
+                      setPipelineRefreshSignal((n) => n + 1)
+                    );
+                  }
+                : undefined
+            }
+            syncBusy={intelBusy}
+            compact
+          />
+
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
             <form
               onSubmit={handleLookupPlayer}

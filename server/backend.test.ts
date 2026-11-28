@@ -16,6 +16,7 @@ import {
   classifySupercellFailureDetailed,
   computeBattleDedupId,
   fetchBrawlApiWithRetry,
+  getBrawlAutomationPipeline,
   getBrawlSyncStatus,
   lookupBrawlPlayerByTag,
   normalizeBrawlToken,
@@ -84,6 +85,28 @@ import {
   isManagedProfileMediaUrl,
   resolveProfileAvatarUrl,
 } from '../src/lib/profileMedia.ts';
+import {
+  archiveTeam,
+  cancelPendingInvitation,
+  createApprovedMember,
+  deleteTeamSafely,
+  inspectTeamDeletionImpact,
+  removeActiveMember,
+} from './memberAdminService.ts';
+import { submitRecruitmentApplication } from './recruitmentService.ts';
+import {
+  dispatchNotifications,
+  listEligibleNotificationRecipients,
+} from './notificationService.ts';
+import {
+  isAdminOnlyProfile,
+  isEligibleSportingMember,
+  validateBrawlTagFormat,
+} from '../src/lib/memberEligibility.ts';
+import {
+  RECRUITMENT_FORM_FIELDS,
+  readTagVerificationStatus,
+} from '../src/lib/recruitmentHelpers.ts';
 
 type PlainRecord = Record<string, unknown>;
 
@@ -111,13 +134,14 @@ function createMockFirestore(initialDocs: Record<string, PlainRecord> = {}) {
     const docPath = normalizeKey(rawPath);
     const parts = docPath.split('/');
     const id = parts[parts.length - 1];
-    return {
+    const ref = {
       id,
       path: docPath,
       async get() {
         const val = store.get(docPath);
         return {
           id,
+          ref,
           exists: Boolean(val),
           data: () => (val ? { ...val } : undefined),
         };
@@ -141,6 +165,7 @@ function createMockFirestore(initialDocs: Record<string, PlainRecord> = {}) {
         store.delete(docPath);
       },
     };
+    return ref;
   };
 
   const makeQuery = (
@@ -229,6 +254,9 @@ function createMockFirestore(initialDocs: Record<string, PlainRecord> = {}) {
         },
         update(ref: ReturnType<typeof makeDocRef>, data: PlainRecord) {
           ops.push(() => ref.update(data));
+        },
+        delete(ref: ReturnType<typeof makeDocRef>) {
+          ops.push(() => ref.delete());
         },
         async commit() {
           for (const op of ops) {
@@ -2400,6 +2428,587 @@ test('Fotos de perfil aceitam apenas mídia interna gerenciada e preservam docum
   assert.equal(resolveProfileAvatarUrl(legacyProfileDoc.avatarUrl), null);
   assert.equal(legacyProfileDoc.bannerUrl, 'https://cdn.external.example/old-banner.jpg');
 });
+
+test('Etapa 3 — Cadastro de integrante aprovado, exclusão de perfil somente admin da contagem esportiva, remoção e cancelamento de convite', async () => {
+  const { db, store } = createMockFirestore({
+    'teams/nxf-alpha': { id: 'nxf-alpha', name: 'NXF Alpha', active: true, isPublic: true },
+    'users/admin1': {
+      uid: 'admin1',
+      fullName: 'Admin Principal',
+      displayName: 'AdminPrincipal',
+      code: '#ADM1',
+      roles: ['primary_admin'],
+      teamIds: [],
+      status: 'active',
+    },
+    'admins/admin1': {
+      uid: 'admin1',
+      role: 'primary_admin',
+      permissions: ['*'],
+      active: true,
+      grantedBy: 'admin1',
+    },
+    'invitations/inv-pending-1': {
+      targetName: 'Convidado Pendente',
+      targetCode: '#PEND1',
+      role: 'player',
+      status: 'pending',
+      tokenHash: 'hash123',
+      expiresAt: Timestamp.fromMillis(Date.now() + 86_400_000),
+    },
+    'matches/m-hist-1': {
+      id: 'm-hist-1',
+      teamAId: 'nxf-alpha',
+      status: 'completed',
+    },
+  });
+
+  const createdAuthUsers = new Map<string, { email: string; password: string; claims?: Record<string, unknown> }>();
+  const revokedUids: string[] = [];
+  const disabledUids: string[] = [];
+  let uidSeq = 1;
+
+  const mockAuth = {
+    async createUser(props: { email?: string; password?: string; displayName?: string }) {
+      const uid = `u_created_${uidSeq++}`;
+      createdAuthUsers.set(uid, { email: String(props.email || ''), password: String(props.password || '') });
+      return { uid } as never;
+    },
+    async setCustomUserClaims(uid: string, claims: Record<string, unknown>) {
+      const u = createdAuthUsers.get(uid);
+      if (u) u.claims = claims;
+    },
+    async deleteUser(uid: string) {
+      createdAuthUsers.delete(uid);
+    },
+    async updateUser(uid: string, props: { disabled?: boolean }) {
+      if (props.disabled) disabledUids.push(uid);
+    },
+    async revokeRefreshTokens(uid: string) {
+      revokedUids.push(uid);
+    },
+  };
+
+  const primaryActor = {
+    uid: 'admin1',
+    displayName: 'AdminPrincipal',
+    capabilities: resolveServerCapabilities(
+      store.get('users/admin1') as never,
+      store.get('admins/admin1') as never
+    ),
+  };
+
+  // 1. Cadastra jogador aprovado com vínculo na equipe NXF Alpha e senha temporária aleatória
+  const playerRes = await createApprovedMember(db, mockAuth as never, primaryActor, {
+    fullName: 'Lucas Competitive',
+    displayName: 'NXF Lucas',
+    brawlTag: '2pp88',
+    role: 'player',
+    teamId: 'nxf-alpha',
+    roleInTeam: 'starter',
+  });
+  assert.equal(playerRes.ok, true);
+  assert.equal(playerRes.status, 201);
+  assert.ok(playerRes.uid);
+  assert.ok(playerRes.temporaryPassword && playerRes.temporaryPassword.length >= 12);
+  assert.equal(playerRes.isAdminOnly, false);
+  assert.deepEqual(playerRes.teamIds, ['nxf-alpha']);
+  assert.equal(store.get(`users/${playerRes.uid}`)?.brawlTag, '#2PP88');
+  assert.equal(store.get(`teamMemberships/nxf-alpha_${playerRes.uid}`)?.status, 'active');
+
+  // 2. Cadastra administrador exclusivamente administrativo SEM Brawl Tag
+  const adminOnlyRes = await createApprovedMember(db, mockAuth as never, primaryActor, {
+    fullName: 'Carla Operacoes',
+    displayName: 'CarlaOps',
+    role: 'delegated_admin',
+    delegatedPermissions: ['teams.manage', 'recruitment.manage'],
+  });
+  assert.equal(adminOnlyRes.ok, true);
+  assert.equal(adminOnlyRes.status, 201);
+  assert.equal(adminOnlyRes.isAdminOnly, true);
+  assert.equal(store.get(`users/${adminOnlyRes.uid}`)?.brawlTag, undefined);
+  assert.equal(
+    isAdminOnlyProfile({ uid: adminOnlyRes.uid!, roles: ['delegated_admin'], teamIds: [] }),
+    true
+  );
+  assert.equal(
+    isEligibleSportingMember({ uid: adminOnlyRes.uid!, roles: ['delegated_admin'], teamIds: [], status: 'active' }),
+    false
+  );
+  // Admin que também joga ou pertence a equipe continua elegível esportivamente
+  assert.equal(
+    isAdminOnlyProfile({ uid: 'dual', roles: ['delegated_admin', 'player'], teamIds: [] }),
+    false
+  );
+  assert.equal(
+    isAdminOnlyProfile({ uid: 'dual2', roles: ['primary_admin'], teamIds: ['nxf-alpha'] }),
+    false
+  );
+
+  // 3. Proteções de remoção: bloqueia auto-remoção e remoção de primary_admin
+  const selfRemove = await removeActiveMember(db, mockAuth as never, primaryActor, 'admin1');
+  assert.equal(selfRemove.ok, false);
+  assert.equal(selfRemove.status, 409);
+
+  // 4. Remove integrante ativo preservando histórico de partidas e encerrando vínculo na equipe
+  const removeRes = await removeActiveMember(db, mockAuth as never, primaryActor, playerRes.uid!);
+  assert.equal(removeRes.ok, true);
+  assert.equal(removeRes.status, 200);
+  assert.equal(removeRes.endedMemberships, 1);
+  assert.equal(store.get(`users/${playerRes.uid}`)?.status, 'suspended');
+  assert.deepEqual(store.get(`users/${playerRes.uid}`)?.teamIds, []);
+  assert.equal(store.get(`publicProfiles/${playerRes.uid}`)?.isActiveMember, false);
+  assert.equal(store.get(`teamMemberships/nxf-alpha_${playerRes.uid}`)?.status, 'inactive');
+  assert.ok(store.has('matches/m-hist-1'));
+  assert.deepEqual(createdAuthUsers.get(playerRes.uid!)?.claims?.roles, ['candidate']);
+  assert.ok(revokedUids.includes(playerRes.uid!));
+
+  // 5. Cancela convite pendente e impede re-cancelamento / aceitação posterior
+  const cancelRes = await cancelPendingInvitation(db, primaryActor, 'inv-pending-1');
+  assert.equal(cancelRes.ok, true);
+  assert.equal(cancelRes.status, 200);
+  assert.equal(store.get('invitations/inv-pending-1')?.status, 'revoked');
+
+  const cancelAgain = await cancelPendingInvitation(db, primaryActor, 'inv-pending-1');
+  assert.equal(cancelAgain.ok, false);
+  assert.equal(cancelAgain.status, 409);
+});
+
+test('Etapa 3 — Ciclo de vida de equipes: bloqueio de exclusão com histórico (409), arquivamento seguro e exclusão limpa sem histórico', async () => {
+  const { db, store } = createMockFirestore({
+    'users/admin1': {
+      uid: 'admin1',
+      fullName: 'Admin',
+      displayName: 'Admin',
+      code: '#ADM1',
+      roles: ['primary_admin'],
+      teamIds: [],
+      status: 'active',
+    },
+    'admins/admin1': {
+      uid: 'admin1',
+      role: 'primary_admin',
+      permissions: ['*'],
+      active: true,
+      grantedBy: 'admin1',
+    },
+    'teams/team-hist': { id: 'team-hist', name: 'NXF Historica', active: true, isPublic: true },
+    'matches/m-1': { id: 'm-1', teamAId: 'team-hist', status: 'completed' },
+    'trainings/tr-1': { id: 'tr-1', teamId: 'team-hist', title: 'Treino Tático' },
+    'teams/team-clean': { id: 'team-clean', name: 'NXF Nova Sem Historico', active: true, isPublic: true },
+    'users/p1': {
+      uid: 'p1',
+      fullName: 'Player One',
+      displayName: 'P1',
+      code: '#P1',
+      roles: ['player'],
+      teamIds: ['team-clean'],
+      status: 'active',
+    },
+    'publicProfiles/p1': { uid: 'p1', nickname: 'P1', teamIds: ['team-clean'] },
+    'teamMemberships/team-clean_p1': {
+      teamId: 'team-clean',
+      uid: 'p1',
+      nickname: 'P1',
+      roleInTeam: 'starter',
+      status: 'active',
+    },
+  });
+
+  const actor = {
+    uid: 'admin1',
+    displayName: 'Admin',
+    capabilities: resolveServerCapabilities(
+      store.get('users/admin1') as never,
+      store.get('admins/admin1') as never
+    ),
+  };
+
+  // 1. Equipe com histórico: inspeção aponta bloqueios e DELETE retorna 409 HISTORY_PROTECTED
+  const histImpact = await inspectTeamDeletionImpact(db, 'team-hist');
+  assert.equal(histImpact.ok, true);
+  if (histImpact.ok) {
+    assert.equal(histImpact.impact.canDelete, false);
+    assert.equal(histImpact.impact.matchesCount, 1);
+    assert.equal(histImpact.impact.trainingsCount, 1);
+  }
+
+  const blockedDelete = await deleteTeamSafely(db, actor, 'team-hist');
+  assert.equal(blockedDelete.ok, false);
+  assert.equal(blockedDelete.status, 409);
+  assert.equal(blockedDelete.code, 'HISTORY_PROTECTED');
+  assert.ok(store.has('teams/team-hist'));
+
+  // 2. Arquivamento tira equipe da operação pública sem perder dados históricos
+  const archived = await archiveTeam(db, actor, 'team-hist');
+  assert.equal(archived.ok, true);
+  assert.equal(store.get('teams/team-hist')?.active, false);
+  assert.equal(store.get('teams/team-hist')?.isPublic, false);
+  assert.ok(store.has('matches/m-1'));
+  assert.ok(store.has('trainings/tr-1'));
+
+  // 3. Equipe sem histórico: exclusão remove equipe, limpa vínculos ativos e sincroniza users.teamIds
+  const deleted = await deleteTeamSafely(db, actor, 'team-clean');
+  assert.equal(deleted.ok, true);
+  assert.equal(deleted.deleted, true);
+  assert.equal(store.has('teams/team-clean'), false);
+  assert.equal(store.has('teamMemberships/team-clean_p1'), false);
+  assert.deepEqual(store.get('users/p1')?.teamIds, []);
+  assert.deepEqual(store.get('publicProfiles/p1')?.teamIds, []);
+});
+
+test('Etapa 3 — Recrutamento estruturado: ordem exata dos 6 campos, validação de Brawl Tag offline e pending_verification/verified', async () => {
+  assert.deepEqual(
+    RECRUITMENT_FORM_FIELDS.map((f) => f.answerLabel),
+    [
+      'Nick',
+      'E-mail',
+      'ID do jogador (Tag do Brawl Stars)',
+      'Experiência competitiva',
+      'Disponibilidade para treinos',
+      'Por que você quer entrar para a NXF?',
+    ]
+  );
+
+  assert.equal(validateBrawlTagFormat('#2PP8Q9').valid, true);
+  assert.equal(validateBrawlTagFormat('#TAG!INVALID').valid, false);
+  assert.equal(validateBrawlTagFormat('#AB').valid, false);
+
+  const { db, store } = createMockFirestore({
+    'vacancies/vac-1': {
+      title: 'Titular Mid',
+      teamId: 'nxf-alpha',
+      status: 'open',
+      isPublic: true,
+    },
+  });
+
+  // 1. Tag inválida bloqueada antes mesmo de consultar Supercell
+  const badTag = await submitRecruitmentApplication(
+    db,
+    { uid: 'cand-1', email: 'cand1@example.com' },
+    {
+      vacancyId: 'vac-1',
+      nick: 'CandOne',
+      email: 'cand1@example.com',
+      brawlTag: '#ZZZ!!!',
+      competitiveExperience: 'Campeonatos mensais',
+      trainingAvailability: 'Seg a Sex 19h-22h',
+      motivation: 'Quero evoluir com o elenco oficial da NXF.',
+    },
+    {
+      lookupPlayer: async () => {
+        throw new Error('Não deveria consultar API para tag com formato inválido');
+      },
+    }
+  );
+  assert.equal(badTag.ok, false);
+  assert.equal(badTag.status, 400);
+
+  // 2. Tag válida + API Supercell indisponível (403) => candidatura aceita como pending_verification
+  const pendingRes = await submitRecruitmentApplication(
+    db,
+    { uid: 'cand-1', email: 'cand1@example.com' },
+    {
+      vacancyId: 'vac-1',
+      nick: 'CandOne',
+      email: 'cand1@example.com',
+      brawlTag: '2pp8q9',
+      competitiveExperience: 'Campeonatos mensais e scrims semanais',
+      trainingAvailability: 'Seg a Sex 19h-22h',
+      motivation: 'Quero competir em alto nível pela Nexo Fury.',
+    },
+    {
+      lookupPlayer: async () => ({
+        ok: false,
+        httpStatus: 403,
+        error: 'HTTP 403 Invalid authorization',
+      }),
+    }
+  );
+  assert.equal(pendingRes.ok, true);
+  assert.equal(pendingRes.status, 201);
+  assert.equal(pendingRes.brawlTag, '#2PP8Q9');
+  assert.equal(pendingRes.tagVerificationStatus, 'pending_verification');
+  const savedApp1 = store.get('applications/vac-1_cand-1');
+  assert.ok(savedApp1);
+  assert.equal(
+    readTagVerificationStatus(savedApp1?.answers as Record<string, string>),
+    'pending_verification'
+  );
+
+  // 3. Candidatura duplicada na mesma vaga retorna 409
+  const duplicateRes = await submitRecruitmentApplication(
+    db,
+    { uid: 'cand-1', email: 'cand1@example.com' },
+    {
+      vacancyId: 'vac-1',
+      nick: 'CandOne',
+      email: 'cand1@example.com',
+      brawlTag: '#2PP8Q9',
+      competitiveExperience: 'Campeonatos mensais e scrims semanais',
+      trainingAvailability: 'Seg a Sex 19h-22h',
+      motivation: 'Tentativa duplicada.',
+    },
+    {
+      lookupPlayer: async () => ({ ok: false, httpStatus: 503, error: 'HTTP 503' }),
+    }
+  );
+  assert.equal(duplicateRes.ok, false);
+  assert.equal(duplicateRes.status, 409);
+
+  // 4. Tag válida + Supercell HTTP 200 => verified
+  const verifiedRes = await submitRecruitmentApplication(
+    db,
+    { uid: 'cand-2', email: 'cand2@example.com' },
+    {
+      vacancyId: 'vac-1',
+      nick: 'CandTwo',
+      email: 'cand2@example.com',
+      brawlTag: '#9Y2LQ8',
+      competitiveExperience: 'Top 500 regional',
+      trainingAvailability: 'Todos os dias após 20h',
+      motivation: 'Foco competitivo na liga oficial.',
+    },
+    {
+      lookupPlayer: async () => ({
+        ok: true,
+        httpStatus: 200,
+        error: null,
+        player: {
+          tag: '#9Y2LQ8',
+          name: 'CandTwoBS',
+          trophies: 58000,
+          highestTrophies: 60000,
+          victories3v3: 9000,
+          soloVictories: 200,
+          duoVictories: 300,
+          expLevel: 210,
+          clubTag: '#CLB1',
+          clubName: 'NXF Fury',
+          brawlersCount: 80,
+          topBrawlers: [],
+        },
+      }),
+    }
+  );
+  assert.equal(verifiedRes.ok, true);
+  assert.equal(verifiedRes.tagVerificationStatus, 'verified');
+  assert.equal(verifiedRes.verifiedPlayerName, 'CandTwoBS');
+});
+
+test('Etapa 3 — Central de Avisos: escopo por cargo (gestor vs admin), bloqueio fora do escopo e proteção contra reenvio duplicado', async () => {
+  const { db, store } = createMockFirestore({
+    'users/admin1': {
+      uid: 'admin1',
+      fullName: 'Admin',
+      displayName: 'Admin1',
+      code: '#ADM1',
+      roles: ['primary_admin'],
+      teamIds: [],
+      status: 'active',
+    },
+    'admins/admin1': {
+      uid: 'admin1',
+      role: 'primary_admin',
+      permissions: ['*'],
+      active: true,
+      grantedBy: 'admin1',
+    },
+    'users/mgrA': {
+      uid: 'mgrA',
+      fullName: 'Gestor A',
+      displayName: 'MgrA',
+      code: '#MGRA',
+      roles: ['manager'],
+      teamIds: ['team-a'],
+      status: 'active',
+    },
+    'users/playerA': {
+      uid: 'playerA',
+      fullName: 'Jogador A',
+      displayName: 'PlayerA',
+      code: '#PA',
+      roles: ['player'],
+      teamIds: ['team-a'],
+      status: 'active',
+    },
+    'users/playerB': {
+      uid: 'playerB',
+      fullName: 'Jogador B',
+      displayName: 'PlayerB',
+      code: '#PB',
+      roles: ['player'],
+      teamIds: ['team-b'],
+      status: 'active',
+    },
+    'teamMemberships/team-a_mgrA': { teamId: 'team-a', uid: 'mgrA', roleInTeam: 'manager', status: 'active' },
+    'teamMemberships/team-a_playerA': { teamId: 'team-a', uid: 'playerA', roleInTeam: 'starter', status: 'active' },
+    'teamMemberships/team-b_playerB': { teamId: 'team-b', uid: 'playerB', roleInTeam: 'starter', status: 'active' },
+  });
+
+  const mgrActor = {
+    uid: 'mgrA',
+    displayName: 'MgrA',
+    capabilities: resolveServerCapabilities(store.get('users/mgrA') as never, null),
+  };
+  const adminActor = {
+    uid: 'admin1',
+    displayName: 'Admin1',
+    capabilities: resolveServerCapabilities(
+      store.get('users/admin1') as never,
+      store.get('admins/admin1') as never
+    ),
+  };
+
+  // Gestor vê apenas integrantes de team-a (não vê playerB de team-b nem admin1)
+  const mgrEligible = await listEligibleNotificationRecipients(db, mgrActor);
+  assert.deepEqual(
+    new Set(mgrEligible.map((r) => r.uid)),
+    new Set(['mgrA', 'playerA'])
+  );
+
+  // Admin vê todos os ativos
+  const adminEligible = await listEligibleNotificationRecipients(db, adminActor);
+  assert.equal(adminEligible.length, 4);
+
+  // Gestor tentando enviar para playerA (permitido) + playerB (bloqueado)
+  const nowMs = 1_760_000_000_000;
+  const firstDispatch = await dispatchNotifications(
+    db,
+    mgrActor,
+    {
+      recipientUids: ['playerA', 'playerB'],
+      title: 'Treino confirmado',
+      body: 'Scrim hoje às 20h no canal oficial.',
+      category: 'training',
+    },
+    nowMs
+  );
+  assert.equal(firstDispatch.ok, true);
+  assert.equal(firstDispatch.sentCount, 1);
+  assert.equal(firstDispatch.blockedCount, 1);
+  assert.deepEqual(firstDispatch.blockedUids, ['playerB']);
+
+  // Reenvio idêntico na janela de 2 minutos é ignorado sem duplicar notificações
+  const duplicateDispatch = await dispatchNotifications(
+    db,
+    mgrActor,
+    {
+      recipientUids: ['playerA', 'playerB'],
+      title: 'Treino confirmado',
+      body: 'Scrim hoje às 20h no canal oficial.',
+      category: 'training',
+    },
+    nowMs + 15_000
+  );
+  assert.equal(duplicateDispatch.ok, true);
+  assert.equal(duplicateDispatch.sentCount, 0);
+  assert.equal(duplicateDispatch.duplicateSkippedCount, 1);
+
+  const storedNotifications = Array.from(store.entries()).filter(([k]) =>
+    k.startsWith('notifications/')
+  );
+  assert.equal(storedNotifications.length, 1);
+});
+
+test('Etapa 3 — Pipeline ponta a ponta Brawl Stars: exclui perfis somente admin, aponta etapa com falha 403 e valida 5 etapas em HTTP 200', async () => {
+  const { db } = createMockFirestore({
+    'users/admin-only': {
+      uid: 'admin-only',
+      displayName: 'AdminOnly',
+      roles: ['primary_admin'],
+      teamIds: [],
+      brawlTag: '#2PP',
+      brawlTagStatus: 'approved',
+      status: 'active',
+    },
+    'users/dual-admin': {
+      uid: 'dual-admin',
+      displayName: 'DualAdmin',
+      roles: ['delegated_admin', 'player'],
+      teamIds: ['team-a'],
+      brawlTag: '#9Y2LQ8',
+      brawlTagStatus: 'approved',
+      status: 'active',
+    },
+    'users/player-pending': {
+      uid: 'player-pending',
+      displayName: 'PendingTagPlayer',
+      roles: ['player'],
+      teamIds: ['team-a'],
+      brawlTag: '#8P9Q2L',
+      brawlTagStatus: 'pending',
+      status: 'active',
+    },
+    'teamMemberships/team-a_dual-admin': {
+      teamId: 'team-a',
+      uid: 'dual-admin',
+      roleInTeam: 'starter',
+      status: 'active',
+    },
+  });
+
+  // 1. Sync deve sincronizar APENAS dual-admin e ignorar admin-only (exclusivamente administrativo)
+  const fetchedUrls: string[] = [];
+  const sync403 = await syncBrawlStarsStats(
+    { force: true, triggeredBy: 'admin1' },
+    {
+      db,
+      token: 'valid-token',
+      fetchImpl: async (url) => {
+        fetchedUrls.push(String(url));
+        return new globalThis.Response(
+          JSON.stringify({ reason: 'accessDenied', message: 'Invalid authorization' }),
+          { status: 403, headers: { 'content-type': 'application/json' } }
+        );
+      },
+      sleepImpl: async () => {},
+    }
+  );
+  assert.equal(sync403.ok, false);
+  assert.equal(fetchedUrls.length, 1);
+  assert.match(fetchedUrls[0], /%239Y2LQ8/);
+
+  // 2. Pipeline aponta exatamente 1 aprovado esportivo, 1 admin-only excluído, 1 tag pendente e etapa com erro em player_sync
+  const pipeline403 = await getBrawlAutomationPipeline({ db, token: 'valid-token' });
+  assert.equal(pipeline403.stages.length, 5);
+  assert.equal(pipeline403.approvedPlayersCount, 1);
+  assert.equal(pipeline403.excludedAdminOnlyCount, 1);
+  assert.equal(pipeline403.pendingTagApprovalsCount, 1);
+  assert.equal(pipeline403.status.isOperational, false);
+  assert.equal(pipeline403.failedStage, 'player_sync');
+
+  // 3. Após HTTP 200 real, pipeline fica operacional sem etapa em erro
+  const sync200 = await syncBrawlStarsStats(
+    { force: true, triggeredBy: 'admin1' },
+    {
+      db,
+      token: 'valid-token',
+      fetchImpl: async () =>
+        new globalThis.Response(
+          JSON.stringify({
+            name: 'DualAdminBS',
+            trophies: 51000,
+            highestTrophies: 53000,
+            '3vs3Victories': 7100,
+            soloVictories: 120,
+            duoVictories: 210,
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } }
+        ),
+      sleepImpl: async () => {},
+    }
+  );
+  assert.equal(sync200.ok, true);
+  assert.equal(sync200.syncedCount, 1);
+
+  const pipeline200 = await getBrawlAutomationPipeline({ db, token: 'valid-token' });
+  assert.equal(pipeline200.status.isOperational, true);
+  assert.equal(pipeline200.failedStage, null);
+  assert.ok(pipeline200.lastSuccessAt);
+});
+
 
 
 
