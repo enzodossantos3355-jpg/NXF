@@ -1,8 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
+import { Link, useSearchParams } from 'react-router-dom';
 import {
   Archive,
+  ArrowRight,
   Ban,
+  CalendarClock,
   Check,
   Copy,
   Eye,
@@ -99,11 +101,14 @@ interface TeamDeletionImpact {
 }
 
 interface CreatedMemberCredentials {
+  uid: string;
   displayName: string;
   code: string;
   loginEmail: string;
   temporaryPassword: string;
   isAdminOnly: boolean;
+  teamId?: string;
+  teamName?: string;
 }
 
 const INVITATION_STATUS_LABELS: Record<Invitation['status'], string> = {
@@ -928,12 +933,19 @@ export function OrganizationPage() {
           roleInTeam: regTeamId ? regTeamRole : 'none',
         },
       });
+      const linkedTeamId = regTeamId || undefined;
+      const linkedTeamName = linkedTeamId
+        ? teamNameById.get(linkedTeamId) || linkedTeamId
+        : undefined;
       setCreatedCredentials({
+        uid: res.uid,
         displayName: regDisplayName.trim(),
         code: res.code,
         loginEmail: res.loginEmail,
         temporaryPassword: res.temporaryPassword,
         isAdminOnly: res.isAdminOnly ?? isAdminOnlyNew,
+        teamId: linkedTeamId,
+        teamName: linkedTeamName,
       });
       setRegFullName('');
       setRegDisplayName('');
@@ -942,7 +954,9 @@ export function OrganizationPage() {
       setRegTeamId('');
       setActiveDrawer('none');
       setFeedback(
-        `Integrante "${regDisplayName.trim()}" cadastrado e aprovado com segurança. Compartilhe as credenciais temporárias exibidas abaixo.`
+        linkedTeamName
+          ? `Integrante "${regDisplayName.trim()}" cadastrado e vinculado à equipe ${linkedTeamName}. Compartilhe as credenciais abaixo ou abra o elenco.`
+          : `Integrante "${regDisplayName.trim()}" cadastrado e aprovado com segurança. Compartilhe as credenciais temporárias exibidas abaixo.`
       );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Erro ao cadastrar integrante aprovado.');
@@ -1190,6 +1204,89 @@ export function OrganizationPage() {
               Conta registrada como <strong className="text-white">perfil exclusivamente administrativo</strong>:
               dispensa Brawl Tag e fica fora da contagem esportiva e da sincronização de jogadores.
             </p>
+          )}
+
+          {/* Próxima ação operacional após cadastro de integrante */}
+          {!createdCredentials.isAdminOnly && (
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-3 border-t border-white/8 text-xs">
+              {createdCredentials.teamId ? (
+                <>
+                  <p className="text-[#E4E4E7]">
+                    Integrante já vinculado à equipe{' '}
+                    <strong className="text-white">
+                      {createdCredentials.teamName || createdCredentials.teamId}
+                    </strong>
+                    . Próximo passo: conferir o elenco ou agendar o primeiro treino.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedTeamId(createdCredentials.teamId!);
+                        setTeamWorkspaceTab('roster');
+                        setActiveSection('teams');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 min-h-[38px] rounded-md bg-[#202027] hover:bg-[#2B2B35] border border-white/12 text-xs font-semibold text-white"
+                    >
+                      <Users className="w-3.5 h-3.5" />
+                      Abrir elenco
+                    </button>
+                    {(capabilities.isPrimaryAdmin ||
+                      capabilities.permissions.includes('teams.manage') ||
+                      capabilities.permissions.includes('trainings.manage') ||
+                      capabilities.isManager ||
+                      capabilities.isCoach) && (
+                      <Link
+                        to={`/painel/treinos?team=${encodeURIComponent(createdCredentials.teamId)}&schedule=1`}
+                        className="inline-flex items-center gap-1.5 px-3.5 min-h-[38px] rounded-md bg-[#DC172B] hover:bg-[#EF3340] text-xs font-semibold text-white"
+                      >
+                        <CalendarClock className="w-3.5 h-3.5" />
+                        Agendar treino
+                        <ArrowRight className="w-3.5 h-3.5" />
+                      </Link>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p className="text-[#E4E4E7]">
+                    Conta criada sem equipe vinculada. Vincule este integrante a um elenco para habilitá-lo nos treinos e confrontos.
+                  </p>
+                  {teams.some((t) => isTeamActive(t) && canManageTeamRoster(t.id)) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const activeManageable = teams.filter((t) => isTeamActive(t));
+                        const targetTeam =
+                          activeManageable.find((t) => canManageTeamRoster(t.id)) ||
+                          activeManageable[0];
+                        if (targetTeam) {
+                          setSelectedTeamId(targetTeam.id);
+                          setTeamWorkspaceTab('roster');
+                          setSelectedMember({
+                            uid: createdCredentials.uid,
+                            displayName: createdCredentials.displayName,
+                            fullName: createdCredentials.displayName,
+                            code: createdCredentials.code,
+                            brawlTag: '',
+                            source: 'users',
+                          });
+                          setMemberNickname(createdCredentials.displayName);
+                          setManualUidMode(false);
+                          setShowAddRosterForm(true);
+                          setActiveSection('teams');
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 min-h-[38px] rounded-md bg-[#DC172B] hover:bg-[#EF3340] text-xs font-semibold text-white shrink-0"
+                    >
+                      <UserPlus className="w-3.5 h-3.5" />
+                      Vincular a uma equipe
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
           )}
         </section>
       )}
@@ -1957,16 +2054,33 @@ export function OrganizationPage() {
                             </p>
                           </div>
 
-                          {canManageTeamRoster(selectedTeam.id) && (
-                            <button
-                              type="button"
-                              onClick={() => setShowAddRosterForm((prev) => !prev)}
-                              className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3.5 min-h-[40px] rounded-md bg-[#202027] hover:bg-[#DC172B] text-xs font-semibold text-white transition-colors"
-                            >
-                              <UserPlus className="w-3.5 h-3.5" />
-                              {showAddRosterForm ? 'Fechar vínculo' : 'Vincular integrante'}
-                            </button>
-                          )}
+                          <div className="flex flex-wrap items-center gap-2 self-start sm:self-auto">
+                            {isTeamActive(selectedTeam) &&
+                              (capabilities.isPrimaryAdmin ||
+                                capabilities.permissions.includes('teams.manage') ||
+                                capabilities.permissions.includes('trainings.manage') ||
+                                canManageTeamRoster(selectedTeam.id) ||
+                                (capabilities.isCoach &&
+                                  capabilities.teamIds.includes(selectedTeam.id))) && (
+                                <Link
+                                  to={`/painel/treinos?team=${encodeURIComponent(selectedTeam.id)}&schedule=1`}
+                                  className="inline-flex items-center gap-1.5 px-3.5 min-h-[40px] rounded-md bg-[#DC172B] hover:bg-[#EF3340] text-xs font-semibold text-white transition-colors"
+                                >
+                                  <CalendarClock className="w-3.5 h-3.5" />
+                                  Agendar treino
+                                </Link>
+                              )}
+                            {canManageTeamRoster(selectedTeam.id) && (
+                              <button
+                                type="button"
+                                onClick={() => setShowAddRosterForm((prev) => !prev)}
+                                className="inline-flex items-center gap-1.5 px-3.5 min-h-[40px] rounded-md bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-xs font-semibold text-white transition-colors"
+                              >
+                                <UserPlus className="w-3.5 h-3.5" />
+                                {showAddRosterForm ? 'Fechar vínculo' : 'Vincular integrante'}
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         {showAddRosterForm && canManageTeamRoster(selectedTeam.id) && (

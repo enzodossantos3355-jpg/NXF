@@ -18,6 +18,7 @@ import {
   fetchBrawlApiWithRetry,
   getBrawlAutomationPipeline,
   getBrawlSyncStatus,
+  getClubHubOverview,
   lookupBrawlPlayerByTag,
   normalizeBrawlToken,
   parseBattlelogItem,
@@ -79,7 +80,11 @@ import {
 } from '../src/lib/organizationHelpers.ts';
 import { assignUserRole, updatePrimaryAdminRole } from './adminGovernanceService.ts';
 import { describeBrawlDiagnostic, resolveBrawlDiagnosticCategory } from '../src/lib/brawlDiagnostics.ts';
-import { classifyMatchResultState } from '../src/lib/competitiveHelpers.ts';
+import {
+  classifyMatchResultState,
+  isDuplicateTrainingCandidate,
+  resolveMatchNextAction,
+} from '../src/lib/competitiveHelpers.ts';
 import {
   extractManagedMediaId,
   isManagedProfileMediaUrl,
@@ -90,7 +95,10 @@ import {
   cancelPendingInvitation,
   createApprovedMember,
   deleteTeamSafely,
+  inspectApplicationOnboarding,
   inspectTeamDeletionImpact,
+  listApplicationOnboardings,
+  onboardApprovedApplication,
   removeActiveMember,
 } from './memberAdminService.ts';
 import { submitRecruitmentApplication } from './recruitmentService.ts';
@@ -3483,6 +3491,596 @@ test('Etapa 4 — Governança: último Admin Principal permite papel duplo (play
   assert.ok(store.get('attendance/tr-1_u_member'));
   assert.ok(store.get('matches/m-1'));
 });
+
+test('Etapa 5 (Fluxo 1 & 2): prevenção de treino duplicado e progressão de partida agendada até resultado público', () => {
+  const baseMs = Date.parse('2026-12-01T20:00:00.000Z');
+  const existing = [
+    {
+      id: 'tr_1',
+      teamId: 'nxf-alpha',
+      title: 'Scrim MD5 — Zona Estratégica',
+      scheduledAtMs: baseMs,
+      status: 'scheduled',
+    },
+    {
+      id: 'tr_cancelled',
+      teamId: 'nxf-alpha',
+      title: 'Treino Cancelado',
+      scheduledAtMs: baseMs,
+      status: 'cancelled',
+    },
+  ];
+
+  // Mesmo time, mesmo título (case-insensitive) e horário dentro de ±5 min -> bloqueado como duplicado
+  const dup = isDuplicateTrainingCandidate(existing, {
+    teamId: 'nxf-alpha',
+    title: '  scrim md5 — zona estratégica ',
+    scheduledAtMs: baseMs + 2 * 60 * 1000,
+  });
+  assert.equal(dup.duplicate, true);
+  assert.equal(dup.existingId, 'tr_1');
+
+  // Horário diferente ou equipe diferente -> permitido
+  const okDifferentTime = isDuplicateTrainingCandidate(existing, {
+    teamId: 'nxf-alpha',
+    title: 'Scrim MD5 — Zona Estratégica',
+    scheduledAtMs: baseMs + 60 * 60 * 1000,
+  });
+  assert.equal(okDifferentTime.duplicate, false);
+
+  const okCancelled = isDuplicateTrainingCandidate(existing, {
+    teamId: 'nxf-alpha',
+    title: 'Treino Cancelado',
+    scheduledAtMs: baseMs,
+  });
+  assert.equal(okCancelled.duplicate, false);
+
+  // Fluxo 2: Partida agendada com Supercell indisponível -> fluxo manual claro
+  const scheduledManual = resolveMatchNextAction(
+    { status: 'scheduled', isPublic: true, nxfScore: 0, opponentScore: 0 },
+    0,
+    { canManageCompetitive: true, supercellOperational: false }
+  );
+  assert.equal(scheduledManual.actionType, 'enter_score');
+  assert.equal(scheduledManual.canScoreManually, true);
+  assert.equal(scheduledManual.resultStageLabel, 'Agendada');
+  assert.match(scheduledManual.detail, /Supercell indisponível/i);
+
+  // Resultado parcial lançado -> em andamento
+  const partialScore = resolveMatchNextAction(
+    { status: 'live_manual', isPublic: true, nxfScore: 1, opponentScore: 0 },
+    0,
+    { canManageCompetitive: true, supercellOperational: false }
+  );
+  assert.equal(partialScore.resultStageLabel, 'Resultado lançado (em andamento)');
+
+  // Pendência do Match Tracker -> prioriza revisão
+  const pendingValidation = resolveMatchNextAction(
+    { status: 'live_manual', isPublic: true, nxfScore: 1, opponentScore: 1 },
+    2,
+    { canManageCompetitive: true, supercellOperational: true }
+  );
+  assert.equal(pendingValidation.actionType, 'review_validation');
+  assert.equal(pendingValidation.resultStageLabel, 'Pendente de validação');
+
+  // Validado e público -> libera consulta no portal público (/competitivo)
+  const validatedPublic = resolveMatchNextAction(
+    {
+      status: 'completed',
+      locked: true,
+      isPublic: true,
+      resultSource: 'hybrid',
+      confirmedBy: 'admin1',
+      nxfScore: 2,
+      opponentScore: 1,
+    },
+    0,
+    { canManageCompetitive: true, supercellOperational: true }
+  );
+  assert.equal(validatedPublic.actionType, 'view_public');
+  assert.equal(validatedPublic.resultStageLabel, 'Validado');
+  assert.equal(validatedPublic.isPublicValidated, true);
+
+  // Validado mas privado -> NÃO oferece link público
+  const validatedPrivate = resolveMatchNextAction(
+    {
+      status: 'completed',
+      locked: true,
+      isPublic: false,
+      resultSource: 'manual',
+      confirmedBy: 'admin1',
+      nxfScore: 2,
+      opponentScore: 0,
+    },
+    0,
+    { canManageCompetitive: true, supercellOperational: true }
+  );
+  assert.equal(validatedPrivate.actionType, 'open_details');
+  assert.equal(validatedPrivate.isPublicValidated, false);
+});
+
+test('Etapa 5 (Fluxo 3): da candidatura aprovada ao integrante sem duplicidade, vínculo de conta existente e tratamento de ambiguidade', async () => {
+  const { db, store } = createMockFirestore({
+    'users/u_primary': {
+      uid: 'u_primary',
+      fullName: 'Admin Principal',
+      displayName: 'Lider',
+      code: 'NXF-001',
+      roles: ['primary_admin'],
+      status: 'active',
+      teamIds: [],
+    },
+    'admins/u_primary': { uid: 'u_primary', isPrimary: true, permissions: [] },
+    'users/u_coach': {
+      uid: 'u_coach',
+      fullName: 'Tecnico Sem Perm',
+      displayName: 'Coach',
+      code: 'NXF-010',
+      roles: ['coach'],
+      status: 'active',
+      teamIds: ['nxf-alpha'],
+    },
+    'teams/nxf-alpha': {
+      id: 'nxf-alpha',
+      name: 'NXF Alpha',
+      category: 'Principal',
+      isPublic: true,
+      active: true,
+    },
+    'teams/nxf-beta': {
+      id: 'nxf-beta',
+      name: 'NXF Beta',
+      category: 'Academy',
+      isPublic: true,
+      active: true,
+    },
+    'vacancies/vac_1': {
+      teamId: 'nxf-alpha',
+      teamName: 'NXF Alpha',
+      title: 'Titular 3v3',
+      roleTarget: 'Jogador Titular',
+      status: 'open',
+    },
+    // Candidatura 1: Nova pessoa (sem conta prévia), etapa aprovada
+    'applications/app_new': {
+      vacancyId: 'vac_1',
+      teamId: 'nxf-alpha',
+      applicantUid: 'pub_abc123',
+      applicantName: 'KiraNXF',
+      brawlTag: '#2PP99AA',
+      answers: {
+        Nick: 'KiraNXF',
+        'E-mail': 'kira.teste@nxf.example',
+        'ID do jogador (Tag do Brawl Stars)': '#2PP99AA',
+      },
+      stage: 'aprovada',
+    },
+    // Candidatura 2: Ainda em teste (NÃO pode converter)
+    'applications/app_not_ready': {
+      vacancyId: 'vac_1',
+      teamId: 'nxf-alpha',
+      applicantUid: 'pub_xyz',
+      applicantName: 'AindaEmTeste',
+      brawlTag: '#88PP22Q',
+      answers: { 'E-mail': 'teste@nxf.example' },
+      stage: 'em_teste',
+    },
+    // Conta existente A (já vinculada à nxf-beta) -> match inequívoco por Brawl Tag
+    'users/u_existing_a': {
+      uid: 'u_existing_a',
+      fullName: 'Bruno Existente',
+      displayName: 'BrunoPro',
+      code: 'NXF-020',
+      email: 'bruno.a@nxf.example',
+      brawlTag: '#99CC22P',
+      brawlTagStatus: 'approved',
+      roles: ['player'],
+      status: 'active',
+      teamIds: ['nxf-beta'],
+    },
+    'publicProfiles/u_existing_a': {
+      uid: 'u_existing_a',
+      nickname: 'BrunoPro',
+      publicRole: 'Jogador',
+      teamIds: ['nxf-beta'],
+      brawlTag: '#99CC22P',
+      brawlTagApproved: true,
+      isActiveMember: true,
+      showInEntrySelector: true,
+    },
+    'teamMemberships/nxf-beta_u_existing_a': {
+      teamId: 'nxf-beta',
+      uid: 'u_existing_a',
+      nickname: 'BrunoPro',
+      roleInTeam: 'starter',
+      status: 'active',
+    },
+    'applications/app_existing': {
+      vacancyId: 'vac_1',
+      teamId: 'nxf-alpha',
+      applicantUid: 'pub_existing',
+      applicantName: 'BrunoPro',
+      brawlTag: '#99CC22P',
+      answers: { 'E-mail': 'bruno.a@nxf.example' },
+      stage: 'aprovada',
+    },
+    // Conta existente B (e-mail diferente, Tag igual à candidatura ambígua)
+    'users/u_existing_b': {
+      uid: 'u_existing_b',
+      fullName: 'Carlos Tag',
+      displayName: 'CarlosB',
+      code: 'NXF-021',
+      email: 'carlos.b@nxf.example',
+      brawlTag: '#77LL88Q',
+      brawlTagStatus: 'pending',
+      roles: ['candidate'],
+      status: 'active',
+      teamIds: [],
+    },
+    // Candidatura ambígua: e-mail bate com u_existing_a e Tag bate com u_existing_b!
+    'applications/app_ambiguous': {
+      vacancyId: 'vac_1',
+      teamId: 'nxf-alpha',
+      applicantUid: 'pub_ambig',
+      applicantName: 'Ambiguo',
+      brawlTag: '#77LL88Q',
+      answers: { 'E-mail': 'bruno.a@nxf.example' },
+      stage: 'aprovada',
+    },
+  });
+
+  let createdAuthCount = 0;
+  const mockAuth = {
+    async createUser(props: { email?: string; displayName?: string }) {
+      createdAuthCount += 1;
+      return { uid: `auth_new_${createdAuthCount}`, email: props.email };
+    },
+    async deleteUser() {},
+    async setCustomUserClaims() {},
+    async revokeRefreshTokens() {},
+  } as never;
+
+  const primaryActor = {
+    uid: 'u_primary',
+    displayName: 'Lider',
+    capabilities: resolveServerCapabilities(
+      store.get('users/u_primary') as never,
+      store.get('admins/u_primary') as never
+    ),
+  };
+  const coachActor = {
+    uid: 'u_coach',
+    displayName: 'Coach',
+    capabilities: resolveServerCapabilities(store.get('users/u_coach') as never, null),
+  };
+
+  // 1. RBAC: Técnico sem users.manage não pode inspecionar nem cadastrar integrante (403)
+  const deniedCheck = await inspectApplicationOnboarding(db, coachActor, 'app_new');
+  assert.equal(deniedCheck.ok, false);
+  assert.equal(deniedCheck.status, 403);
+
+  // 2. Candidatura não aprovada ('em_teste') não é elegível e falha com 409
+  const notReadyCheck = await inspectApplicationOnboarding(db, primaryActor, 'app_not_ready');
+  assert.equal(notReadyCheck.ok, true);
+  assert.equal(notReadyCheck.eligible, false);
+  const notReadySubmit = await onboardApprovedApplication(db, mockAuth, primaryActor, 'app_not_ready', {
+    action: 'create_new',
+  });
+  assert.equal(notReadySubmit.ok, false);
+  assert.equal(notReadySubmit.status, 409);
+
+  // 3. Nova pessoa aprovada -> pré-preenche Nick, Tag, E-mail privado e equipe sugerida da vaga
+  const newCheck = await inspectApplicationOnboarding(db, primaryActor, 'app_new');
+  assert.equal(newCheck.ok, true);
+  assert.equal(newCheck.mode, 'new_account');
+  assert.equal(newCheck.suggested?.nick, 'KiraNXF');
+  assert.equal(newCheck.suggested?.brawlTag, '#2PP99AA');
+  assert.equal(newCheck.suggested?.privateEmail, 'kira.teste@nxf.example');
+  assert.equal(newCheck.suggested?.teamId, 'nxf-alpha');
+  assert.equal(newCheck.suggested?.role, 'player');
+
+  const createdRes = await onboardApprovedApplication(db, mockAuth, primaryActor, 'app_new', {
+    action: 'create_new',
+    displayName: 'KiraNXF',
+    fullName: 'Kira NXF',
+    brawlTag: '#2PP99AA',
+    email: 'kira.teste@nxf.example',
+    role: 'player',
+    teamId: 'nxf-alpha',
+    roleInTeam: 'starter',
+  });
+  assert.equal(createdRes.ok, true);
+  assert.equal(createdRes.status, 201);
+  assert.equal(createdRes.mode, 'created');
+  assert.equal(createdAuthCount, 1);
+  assert.ok(createdRes.credentials?.temporaryPassword);
+  assert.equal(createdRes.onboarding?.teamId, 'nxf-alpha');
+  assert.ok(store.get('applicationOnboardings/app_new'));
+  assert.ok(store.get(`teamMemberships/nxf-alpha_${createdRes.onboarding!.uid}`));
+
+  // Repetir na mesma candidatura -> bloqueado (409 ALREADY_ONBOARDED), sem criar nova conta
+  const repeatRes = await onboardApprovedApplication(db, mockAuth, primaryActor, 'app_new', {
+    action: 'create_new',
+  });
+  assert.equal(repeatRes.ok, false);
+  assert.equal(repeatRes.status, 409);
+  assert.equal(repeatRes.code, 'ALREADY_ONBOARDED');
+  assert.equal(createdAuthCount, 1);
+
+  // 4. Conta existente inequívoca -> detecta existing_match, bloqueia criação duplicada e vincula preservando equipe anterior!
+  const existingCheck = await inspectApplicationOnboarding(db, primaryActor, 'app_existing');
+  assert.equal(existingCheck.ok, true);
+  assert.equal(existingCheck.mode, 'existing_match');
+  assert.equal(existingCheck.matchedUsers?.length, 1);
+  assert.equal(existingCheck.matchedUsers?.[0].uid, 'u_existing_a');
+
+  const blockedDupCreate = await onboardApprovedApplication(db, mockAuth, primaryActor, 'app_existing', {
+    action: 'create_new',
+  });
+  assert.equal(blockedDupCreate.ok, false);
+  assert.equal(blockedDupCreate.status, 409);
+  assert.equal(createdAuthCount, 1);
+
+  const linkedRes = await onboardApprovedApplication(db, mockAuth, primaryActor, 'app_existing', {
+    action: 'link_existing',
+    targetUid: 'u_existing_a',
+    role: 'player',
+    teamId: 'nxf-alpha',
+    roleInTeam: 'starter',
+  });
+  assert.equal(linkedRes.ok, true);
+  assert.equal(linkedRes.mode, 'linked');
+  assert.equal(createdAuthCount, 1); // Nenhuma conta Auth duplicada criada!
+  // Preserva vínculo antigo em nxf-beta E adiciona vínculo em nxf-alpha!
+  const updatedTeamIds = (store.get('users/u_existing_a') as { teamIds: string[] }).teamIds;
+  assert.deepEqual(new Set(updatedTeamIds), new Set(['nxf-beta', 'nxf-alpha']));
+
+  // 5. Ambiguidade (2 contas distintas) -> exige revisão e seleção explícita
+  const ambigCheck = await inspectApplicationOnboarding(db, primaryActor, 'app_ambiguous');
+  assert.equal(ambigCheck.ok, true);
+  assert.equal(ambigCheck.mode, 'ambiguous');
+  assert.equal(ambigCheck.matchedUsers?.length, 2);
+
+  const ambigCreateBlocked = await onboardApprovedApplication(
+    db,
+    mockAuth,
+    primaryActor,
+    'app_ambiguous',
+    { action: 'create_new' }
+  );
+  assert.equal(ambigCreateBlocked.ok, false);
+  assert.equal(ambigCreateBlocked.status, 409);
+  assert.equal(ambigCreateBlocked.code, 'AMBIGUOUS_ACCOUNT_MATCH');
+
+  // Admin revisa e escolhe explicitamente u_existing_b -> promove de candidate para player e vincula
+  const ambigLinkRes = await onboardApprovedApplication(
+    db,
+    mockAuth,
+    primaryActor,
+    'app_ambiguous',
+    {
+      action: 'link_existing',
+      targetUid: 'u_existing_b',
+      role: 'player',
+      teamId: 'nxf-alpha',
+      roleInTeam: 'reserve',
+    }
+  );
+  assert.equal(ambigLinkRes.ok, true);
+  assert.equal(ambigLinkRes.mode, 'linked');
+  const promotedRoles = (store.get('users/u_existing_b') as { roles: string[] }).roles;
+  assert.equal(promotedRoles.includes('player'), true);
+  assert.equal(promotedRoles.includes('candidate'), false);
+
+  // Listagem de onboardings retorna todos os 3 registros concluídos
+  const listRes = await listApplicationOnboardings(db, primaryActor);
+  assert.equal(listRes.ok, true);
+  assert.equal(Object.keys(listRes.onboardings || {}).length, 3);
+});
+
+test('Etapa 5 (Parte 5): Central do Clube NXF (Brawlify-inspired) cobre equipe com dados, equipe sem histórico, filtros e falha Supercell preservando dados', async () => {
+  const nowMs = Date.parse('2026-12-10T18:00:00.000Z');
+  const recentBattleMs = nowMs - 2 * 24 * 3600 * 1000; // 2 dias atrás (entra em 7d)
+  const olderBattleMs = nowMs - 20 * 24 * 3600 * 1000; // 20 dias atrás (entra em 30d, fora de 7d)
+
+  const { db } = createMockFirestore({
+    // Simula falha HTTP 403 recente na Supercell, mas com último sucesso anterior confirmado
+    'systemSettings/global': { brawlApiConfigured: false, brawlSyncIntervalHours: 6 },
+    'systemJobs/brawlStarsSync': {
+      running: false,
+      lastStatus: 'auth_rejected',
+      lastDiagnosticCategory: 'auth_rejected',
+      lastHttpStatus: 403,
+      lastError: 'HTTP 403 (accessDenied.invalidIp)',
+      lastSuccessAt: Timestamp.fromMillis(nowMs - 6 * 3600 * 1000),
+      lastRunAt: Timestamp.fromMillis(nowMs - 30 * 60 * 1000),
+      lastSuccessCount: 2,
+      lastErrorCount: 1,
+    },
+    'teams/nxf-alpha': {
+      id: 'nxf-alpha',
+      name: 'NXF Alpha',
+      category: 'Principal',
+      isPublic: true,
+      active: true,
+    },
+    'teams/nxf-empty': {
+      id: 'nxf-empty',
+      name: 'NXF Academy Nova',
+      category: 'Academy',
+      isPublic: true,
+      active: true,
+    },
+    'teamMemberships/nxf-alpha_p1': {
+      teamId: 'nxf-alpha',
+      uid: 'p1',
+      nickname: 'Vortex',
+      roleInTeam: 'starter',
+      status: 'active',
+    },
+    'teamMemberships/nxf-alpha_p2': {
+      teamId: 'nxf-alpha',
+      uid: 'p2',
+      nickname: 'Blaze',
+      roleInTeam: 'starter',
+      status: 'active',
+    },
+    'publicProfiles/p1': {
+      uid: 'p1',
+      nickname: 'Vortex',
+      brawlTag: '#2PP111',
+      // Foto enviada pelo fluxo interno -> preservada
+      avatarUrl: '/api/media/media_vortex_123',
+      bannerUrl: 'https://legacy.example/banner.png',
+    },
+    'publicProfiles/p2': {
+      uid: 'p2',
+      nickname: 'Blaze',
+      brawlTag: '#2PP222',
+      // Link externo legado -> deve virar null (avatar padrão)
+      avatarUrl: 'https://external.example/old-avatar.png',
+    },
+    'playerStats/p1': {
+      uid: 'p1',
+      brawlTag: '#2PP111',
+      trophies: 62400,
+      victories3v3: 14200,
+      lastSyncedAt: Timestamp.fromMillis(nowMs - 6 * 3600 * 1000),
+    },
+    'trainings/tr_next': {
+      teamId: 'nxf-alpha',
+      teamName: 'NXF Alpha',
+      title: 'Treino Draft Bounty',
+      status: 'scheduled',
+      scheduledAt: Timestamp.fromMillis(nowMs + 4 * 3600 * 1000),
+      durationMinutes: 90,
+    },
+    'matches/m_next': {
+      tournamentName: 'Liga NXF',
+      format: 'MD5',
+      teamAName: 'NXF Alpha',
+      teamBName: 'Rival FC',
+      nxfScore: 0,
+      opponentScore: 0,
+      status: 'scheduled',
+      isPublic: true,
+      scheduledAt: Timestamp.fromMillis(nowMs + 24 * 3600 * 1000),
+    },
+    'matches/m_official_done': {
+      tournamentName: 'Liga NXF',
+      format: 'MD3',
+      teamAName: 'NXF Alpha',
+      teamBName: 'Fury Squad',
+      nxfScore: 2,
+      opponentScore: 1,
+      status: 'completed',
+      locked: true,
+      isPublic: true,
+      resultSource: 'hybrid',
+      confirmedBy: 'admin1',
+      scheduledAt: Timestamp.fromMillis(nowMs - 12 * 3600 * 1000),
+    },
+    'brawlBattles/bat_1': {
+      battleId: 'bat_1',
+      battleTime: '20261208T180000.000Z',
+      battleTimeMs: recentBattleMs,
+      mode: 'bounty',
+      map: 'Shooting Star',
+      battleType: 'ranked',
+      participantTags: ['#2PP111', '#2PP222', '#OPP1'],
+      perspectives: { '#2PP111': 'victory' },
+      teams: [
+        [
+          { tag: '#2PP111', name: 'Vortex', brawlerName: 'PIPER', brawlerId: 1, power: 11, trophies: 900 },
+          { tag: '#2PP222', name: 'Blaze', brawlerName: 'ANGELO', brawlerId: 2, power: 11, trophies: 880 },
+        ],
+        [{ tag: '#OPP1', name: 'Rival', brawlerName: 'BROCK', brawlerId: 3, power: 11, trophies: 850 }],
+      ],
+    },
+    'brawlBattles/bat_2': {
+      battleId: 'bat_2',
+      battleTime: '20261208T181000.000Z',
+      battleTimeMs: recentBattleMs + 600_000,
+      mode: 'bounty',
+      map: 'Shooting Star',
+      battleType: 'ranked',
+      participantTags: ['#2PP111', '#OPP1'],
+      perspectives: { '#2PP111': 'victory' },
+      teams: [
+        [{ tag: '#2PP111', name: 'Vortex', brawlerName: 'PIPER', brawlerId: 1, power: 11, trophies: 900 }],
+        [{ tag: '#OPP1', name: 'Rival', brawlerName: 'BELLE', brawlerId: 4, power: 11, trophies: 850 }],
+      ],
+    },
+    'brawlBattles/bat_3': {
+      battleId: 'bat_3',
+      battleTime: '20261120T180000.000Z',
+      battleTimeMs: olderBattleMs,
+      mode: 'gemGrab',
+      map: 'Hard Rock Mine',
+      battleType: 'ranked',
+      participantTags: ['#2PP111', '#2PP222', '#OPP1'],
+      perspectives: { '#2PP111': 'defeat' },
+      teams: [
+        [
+          { tag: '#2PP111', name: 'Vortex', brawlerName: 'GENE', brawlerId: 5, power: 11, trophies: 900 },
+          { tag: '#2PP222', name: 'Blaze', brawlerName: 'SANDY', brawlerId: 6, power: 11, trophies: 880 },
+        ],
+        [{ tag: '#OPP1', name: 'Rival', brawlerName: 'TARA', brawlerId: 7, power: 11, trophies: 850 }],
+      ],
+    },
+  });
+
+  // 1. Visão completa com Supercell em 403 -> mantém últimos dados confirmados e expõe erro claramente
+  const hubAll = await getClubHubOverview(
+    db,
+    { teamId: 'nxf-alpha', period: 'all', nowMs },
+    { token: 'dummy-token' }
+  );
+  assert.equal(hubAll.syncStatus.isOperational, false);
+  assert.equal(hubAll.syncStatus.lastHttpStatus, 403);
+  assert.ok(hubAll.syncStatus.lastSuccessAt);
+  assert.equal(hubAll.overview.nextTraining?.id, 'tr_next');
+  assert.equal(hubAll.overview.nextMatch?.id, 'm_next');
+
+  // Distinção explícita entre resultados oficiais do clube e batalhas do Battlelog
+  assert.equal(hubAll.overview.recentOfficialResults.length, 2);
+  assert.equal(hubAll.overview.recentOfficialResults[0].origin, 'official_club');
+  assert.equal(hubAll.overview.recentBattlelogBattles.length, 3);
+  assert.equal(hubAll.overview.recentBattlelogBattles[0].origin, 'battlelog');
+
+  // Equipe com dados suficientes (3 batalhas) -> mapas, modos e brawlers + avatars sanitizados (sem links externos)
+  assert.equal(hubAll.selectedTeam?.id, 'nxf-alpha');
+  assert.equal(hubAll.selectedTeam?.analyzedBattles, 3);
+  assert.equal(hubAll.selectedTeam?.sufficientData, true);
+  assert.equal(hubAll.selectedTeam?.topMaps[0].map, 'Shooting Star');
+  assert.equal(hubAll.selectedTeam?.topBrawlers[0].brawlerName, 'PIPER');
+  const p1 = hubAll.selectedTeam?.roster.find((p) => p.uid === 'p1');
+  const p2 = hubAll.selectedTeam?.roster.find((p) => p.uid === 'p2');
+  assert.equal(p1?.avatarUrl, '/api/media/media_vortex_123');
+  assert.equal(p2?.avatarUrl, null); // Link externo legado filtrado para avatar padrão!
+
+  // 2. Filtro por período (7d) e modo ('bounty') -> restringe para as 2 batalhas recentes
+  const hub7d = await getClubHubOverview(
+    db,
+    { teamId: 'nxf-alpha', period: '7d', mode: 'bounty', nowMs },
+    { token: 'dummy-token' }
+  );
+  assert.equal(hub7d.selectedTeam?.analyzedBattles, 2);
+  assert.equal(hub7d.selectedTeam?.winRate, 100);
+  assert.equal(hub7d.selectedTeam?.sufficientData, false); // 2 < 3 mínimo recomendado
+
+  // 3. Equipe sem histórico -> resposta limpa com sufficientData=false e 0 batalhas
+  const hubEmpty = await getClubHubOverview(
+    db,
+    { teamId: 'nxf-empty', period: 'all', nowMs },
+    { token: 'dummy-token' }
+  );
+  assert.equal(hubEmpty.selectedTeam?.id, 'nxf-empty');
+  assert.equal(hubEmpty.selectedTeam?.analyzedBattles, 0);
+  assert.equal(hubEmpty.selectedTeam?.sufficientData, false);
+  assert.equal(hubEmpty.selectedTeam?.topMaps.length, 0);
+});
+
 
 
 

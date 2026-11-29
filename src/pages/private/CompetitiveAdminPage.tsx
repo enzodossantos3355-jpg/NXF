@@ -9,6 +9,7 @@ import {
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  ExternalLink,
   Eye,
   Lock,
   Plus,
@@ -35,6 +36,7 @@ import { formatFirestoreDate } from '../../lib/permissions';
 import {
   classifyMatchResultState,
   fetchMatchTrackerStatus,
+  resolveMatchNextAction,
   type MatchTrackerStatusResponse,
 } from '../../lib/competitiveService';
 import {
@@ -43,6 +45,7 @@ import {
   LoadingSkeleton,
 } from '../../components/common/StateViews';
 import { BrawlPipelinePanel } from '../../components/common/AdminUi';
+import { ClubHubPanel } from '../../components/competitive/ClubHubPanel';
 import type {
   AdditionalTiebreakerPolicy,
   BrawlerStatSummary,
@@ -168,9 +171,13 @@ export function CompetitiveAdminPage() {
         ? 'validation'
         : 'tournaments';
 
-  const setActiveTab = (tab: ActiveTab) => {
-    setSearchParams({ tab }, { replace: true });
+  const setActiveTab = (tab: ActiveTab, matchId?: string) => {
+    const next: Record<string, string> = { tab };
+    if (matchId) next.match = matchId;
+    setSearchParams(next, { replace: true });
   };
+
+  const focusedMatchParam = searchParams.get('match') || '';
 
   const [teams, setTeams] = useState<Team[]>([]);
   const [tournaments, setTournaments] = useState<Tournament[]>([]);
@@ -235,6 +242,7 @@ export function CompetitiveAdminPage() {
   const [lookupTag, setLookupTag] = useState('');
   const [lookupResult, setLookupResult] = useState<PlayerLookupResponse['player'] | null>(null);
   const [intelBusy, setIntelBusy] = useState(false);
+  const [supercellOperational, setSupercellOperational] = useState<boolean>(true);
 
   // Estado geral de ações
   const [actionBusy, setActionBusy] = useState(false);
@@ -319,6 +327,42 @@ export function CompetitiveAdminPage() {
       setTrackerQueryState({ status: 'forbidden' });
     }
   }, [firebaseUser, capabilities.canManageCompetitive, loadTrackerStatus]);
+
+  // Consulta estado da Supercell para informar claramente quando o fluxo manual é a via principal
+  useEffect(() => {
+    if (!firebaseUser) return;
+    let active = true;
+    apiFetch<{ ok?: boolean; isOperational?: boolean }>('/api/brawl/status')
+      .then((res) => {
+        if (active && typeof res.isOperational === 'boolean') {
+          setSupercellOperational(res.isOperational);
+        }
+      })
+      .catch(() => {
+        if (active) setSupercellOperational(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [firebaseUser, pipelineRefreshSignal]);
+
+  // Deep-link ?match=<id> vindo da Visão Geral ou Central do Clube
+  useEffect(() => {
+    if (!focusedMatchParam) return;
+    if (activeTab === 'matches') {
+      setMatchFilter('all');
+      setSelectedMatchId(focusedMatchParam);
+      setTimeout(() => {
+        const el = document.getElementById(`match-card-${focusedMatchParam}`);
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 120);
+    } else if (activeTab === 'validation') {
+      setTimeout(() => {
+        const el = document.getElementById(`validation-match-${focusedMatchParam}`);
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }, 120);
+    }
+  }, [activeTab, focusedMatchParam, matches.length]);
 
   useEffect(() => {
     if (activeTab === 'validation' && capabilities.canManageCompetitive) {
@@ -1820,6 +1864,23 @@ export function CompetitiveAdminPage() {
                 ))}
             </div>
 
+            {!supercellOperational && capabilities.canManageCompetitive && (
+              <div className="bg-[#0D0D10] border border-amber-500/40 rounded-lg p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0 mt-0.5" />
+                  <p className="text-[#E4E4E7] leading-relaxed">
+                    <strong className="text-white">API Supercell indisponível no momento:</strong> o lançamento manual de jogos, placares e encerramento de séries permanece liberado abaixo para cargos competitivos autorizados.
+                  </p>
+                </div>
+                <Link
+                  to="/painel/system?tab=integrations"
+                  className="text-xs font-semibold text-amber-300 hover:underline whitespace-nowrap shrink-0"
+                >
+                  Ver status da integração
+                </Link>
+              </div>
+            )}
+
             {filteredMatches.length === 0 ? (
               <EmptyState
                 title="Nenhuma partida encontrada neste filtro"
@@ -1830,11 +1891,21 @@ export function CompetitiveAdminPage() {
                 {filteredMatches.map((m) => {
                   const pendingCount = pendingByMatchId.get(m.id) || 0;
                   const stateDesc = classifyMatchResultState(m, pendingCount);
+                  const nextAction = resolveMatchNextAction(m, pendingCount, {
+                    canManageCompetitive: capabilities.canManageCompetitive,
+                    supercellOperational,
+                  });
                   const detailsOpen = selectedMatchId === m.id;
+                  const isFocusedFromUrl = focusedMatchParam === m.id;
                   return (
                     <div
                       key={m.id}
-                      className="bg-[#15151A] border border-white/8 rounded-lg p-4 space-y-3"
+                      id={`match-card-${m.id}`}
+                      className={`bg-[#15151A] border rounded-lg p-4 space-y-3 transition-colors ${
+                        isFocusedFromUrl
+                          ? 'border-[#DC172B] ring-1 ring-[#DC172B]/35'
+                          : 'border-white/8'
+                      }`}
                     >
                       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
                         <div className="space-y-1 min-w-0">
@@ -1854,12 +1925,17 @@ export function CompetitiveAdminPage() {
                             <span>{formatFirestoreDate(m.scheduledAt)}</span>
                             <span className="text-[#71717A]">·</span>
                             {renderMatchStateLine(m)}
+                            <span className="text-[#71717A]">·</span>
+                            <span className="text-[#E4E4E7]">{nextAction.resultStageLabel}</span>
                           </div>
                           <p className="text-base font-bold text-white font-mono-tabular">
                             {m.teamAName || m.teamName} ({m.nxfScore ?? 0}) × ({m.opponentScore ?? 0}){' '}
                             {m.teamBName || m.opponentName}
                           </p>
-                          <p className="text-xs text-[#71717A]">{stateDesc.description}</p>
+                          <p className="text-xs text-[#A1A1AA]">
+                            <span className="text-[#71717A]">Próximo passo:</span>{' '}
+                            {nextAction.detail}
+                          </p>
                         </div>
 
                         <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -1871,10 +1947,19 @@ export function CompetitiveAdminPage() {
                             <Eye className="w-3.5 h-3.5" />
                             {detailsOpen ? 'Fechar detalhes' : 'Abrir detalhes'}
                           </button>
+                          {nextAction.isPublicValidated && (
+                            <Link
+                              to="/competitivo"
+                              className="inline-flex items-center gap-1.5 px-3 min-h-[38px] bg-[#0D0D10] hover:bg-[#202027] border border-emerald-500/35 rounded-md text-xs font-semibold text-emerald-400"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                              Resultado público
+                            </Link>
+                          )}
                           {pendingCount > 0 && (
                             <button
                               type="button"
-                              onClick={() => setActiveTab('validation')}
+                              onClick={() => setActiveTab('validation', m.id)}
                               className="px-3 min-h-[38px] bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 rounded-md text-xs font-semibold text-amber-300"
                             >
                               Revisar resultado ({pendingCount})
@@ -1920,12 +2005,15 @@ export function CompetitiveAdminPage() {
                               <p className="text-[11px] text-[#71717A]">Identificador e etapa</p>
                               <p className="font-mono-tabular text-white break-all">{m.id}</p>
                               <p className="text-[#A1A1AA]">
-                                {m.stage || 'avulsa'} · {m.format} · {m.locked ? 'Travada' : 'Aberta'}
+                                {m.stage || 'avulsa'} · {m.format} · {m.locked ? 'Fase travada' : 'Aberta'} ·{' '}
+                                {m.isPublic !== false ? 'Pública (/competitivo)' : 'Privada'}
                               </p>
                             </div>
                             <div>
-                              <p className="text-[11px] text-[#71717A]">Origem e validação</p>
-                              <p className="text-white font-medium">{stateDesc.label}</p>
+                              <p className="text-[11px] text-[#71717A]">Estado e origem do resultado</p>
+                              <p className="text-white font-medium">
+                                {nextAction.resultStageLabel} ({stateDesc.label})
+                              </p>
                               <p className="text-[#A1A1AA]">
                                 Fonte: {m.resultSource || 'manual'}
                                 {m.winnerTeamId
@@ -1938,21 +2026,32 @@ export function CompetitiveAdminPage() {
                               </p>
                             </div>
                             <div>
-                              <p className="text-[11px] text-[#71717A]">Fila do Match Tracker</p>
+                              <p className="text-[11px] text-[#71717A]">Fila do Match Tracker & Portal</p>
                               <p className="text-white">
                                 {pendingCount > 0
                                   ? `${pendingCount} batalha(s) pendente(s) de revisão`
                                   : 'Sem pendências de validação'}
                               </p>
-                              {pendingCount > 0 && (
-                                <button
-                                  type="button"
-                                  onClick={() => setActiveTab('validation')}
-                                  className="text-[#EF3340] hover:underline font-semibold mt-0.5"
-                                >
-                                  Ir para Resultados a validar
-                                </button>
-                              )}
+                              <div className="flex flex-wrap items-center gap-3 mt-0.5">
+                                {pendingCount > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveTab('validation', m.id)}
+                                    className="text-[#EF3340] hover:underline font-semibold"
+                                  >
+                                    Ir para Resultados a validar
+                                  </button>
+                                )}
+                                {nextAction.isPublicValidated && (
+                                  <Link
+                                    to="/competitivo"
+                                    className="text-emerald-400 hover:underline font-semibold inline-flex items-center gap-1"
+                                  >
+                                    Consultar no portal público
+                                    <ExternalLink className="w-3 h-3" />
+                                  </Link>
+                                )}
+                              </div>
                             </div>
                           </div>
 
@@ -2090,10 +2189,17 @@ export function CompetitiveAdminPage() {
                   />
                 ) : (
                   <div className="space-y-3">
-                    {trackerQueryState.data.pendingCandidates.map((cand) => (
+                    {trackerQueryState.data.pendingCandidates.map((cand) => {
+                      const isTargetCandidate = Boolean(focusedMatchParam && cand.matchId === focusedMatchParam);
+                      return (
                       <div
                         key={cand.id}
-                        className="bg-[#15151A] border border-[#D97706]/40 rounded-lg p-4 space-y-3"
+                        id={cand.matchId ? `validation-match-${cand.matchId}` : undefined}
+                        className={`bg-[#15151A] border rounded-lg p-4 space-y-3 ${
+                          isTargetCandidate
+                            ? 'border-[#DC172B] ring-1 ring-[#DC172B]/35'
+                            : 'border-[#D97706]/40'
+                        }`}
                       >
                         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                           <div>
@@ -2105,6 +2211,18 @@ export function CompetitiveAdminPage() {
                             </p>
                             <p className="text-[11px] font-mono-tabular text-[#71717A]">
                               Battle ID: {cand.battleId} · Horário: {cand.battleTime}
+                              {cand.matchId && (
+                                <>
+                                  {' · '}
+                                  <button
+                                    type="button"
+                                    onClick={() => setActiveTab('matches', cand.matchId)}
+                                    className="text-[#E4E4E7] hover:text-white underline"
+                                  >
+                                    Abrir partida
+                                  </button>
+                                </>
+                              )}
                             </p>
                           </div>
                           <div className="flex flex-wrap gap-2">
@@ -2175,7 +2293,8 @@ export function CompetitiveAdminPage() {
                           </div>
                         )}
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 )}
               </section>
@@ -2235,10 +2354,37 @@ export function CompetitiveAdminPage() {
       )}
 
       {/* ===================================================================== */}
-      {/* ABA 4: INTELIGÊNCIA BRAWL                                             */}
+      {/* ABA 4: CENTRAL DO CLUBE NXF + INTELIGÊNCIA BRAWL                      */}
       {/* ===================================================================== */}
       {activeTab === 'intelligence' && (
         <div className="space-y-6">
+          <ClubHubPanel
+            refreshSignal={pipelineRefreshSignal}
+            canScheduleTrainings={
+              capabilities.isPrimaryAdmin ||
+              capabilities.permissions.includes('teams.manage') ||
+              capabilities.permissions.includes('trainings.manage') ||
+              capabilities.isManager ||
+              capabilities.isCoach
+            }
+            canTriggerSync={capabilities.canManageCompetitive}
+            onTriggerSync={
+              capabilities.canManageCompetitive
+                ? () => {
+                    void handleSyncBrawlNow().finally(() =>
+                      setPipelineRefreshSignal((n) => n + 1)
+                    );
+                  }
+                : undefined
+            }
+            syncBusy={intelBusy}
+            onOpenMatch={(matchId) => {
+              setSelectedMatchId(matchId);
+              setActiveTab('matches', matchId);
+            }}
+            onOpenValidation={(matchId) => setActiveTab('validation', matchId)}
+          />
+
           <BrawlPipelinePanel
             refreshSignal={pipelineRefreshSignal}
             onTriggerSync={

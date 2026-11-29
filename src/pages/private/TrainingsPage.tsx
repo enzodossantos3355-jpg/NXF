@@ -1,5 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { CalendarClock, Check, Clock, Plus, X } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useSearchParams } from 'react-router-dom';
+import { ArrowRight, CalendarClock, Check, Clock, Plus, X } from 'lucide-react';
 import {
   addDoc,
   collection,
@@ -16,6 +17,7 @@ import {
 import { db } from '../../lib/firebase';
 import { useAuth } from '../../context/AuthContext';
 import { formatFirestoreDate } from '../../lib/permissions';
+import { isDuplicateTrainingCandidate } from '../../lib/competitiveHelpers';
 import { EmptyState, LoadingSkeleton } from '../../components/common/StateViews';
 import {
   AdminFeedbackBanner,
@@ -51,6 +53,7 @@ function toMillis(ts: unknown): number {
 
 export function TrainingsPage() {
   const { firebaseUser, publicProfile, userDoc, capabilities } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
   const [teams, setTeams] = useState<Team[]>([]);
   const [memberships, setMemberships] = useState<TeamMembership[]>([]);
   const [trainings, setTrainings] = useState<Training[]>([]);
@@ -59,6 +62,15 @@ export function TrainingsPage() {
 
   const [filterTeamId, setFilterTeamId] = useState('all');
   const [showScheduleForm, setShowScheduleForm] = useState(false);
+  const [focusedTrainingId, setFocusedTrainingId] = useState<string | null>(null);
+  const [createdTrainingBanner, setCreatedTrainingBanner] = useState<{
+    id: string;
+    teamId: string;
+    teamName: string;
+    title: string;
+  } | null>(null);
+  const [duplicateTrainingId, setDuplicateTrainingId] = useState<string | null>(null);
+  const appliedQueryPrefillRef = useRef(false);
 
   // Formulário: Agendar treino (equipe, data, horário, duração, título e objetivo)
   const [teamId, setTeamId] = useState('');
@@ -206,6 +218,38 @@ export function TrainingsPage() {
     }
   }, [schedulableTeams, teamId]);
 
+  // Suporte a deep-link: ?team=<id>&schedule=1 (do elenco/Central do Clube) e ?training=<id>
+  useEffect(() => {
+    const paramTraining = searchParams.get('training');
+    if (paramTraining) {
+      setFocusedTrainingId(paramTraining);
+    }
+
+    const paramTeam = searchParams.get('team');
+    const paramSchedule = searchParams.get('schedule');
+
+    if (paramTeam && teams.some((t) => t.id === paramTeam)) {
+      if (paramSchedule === '1' && canManageTrainings && !appliedQueryPrefillRef.current) {
+        if (schedulableTeams.some((t) => t.id === paramTeam)) {
+          setTeamId(paramTeam);
+          setShowScheduleForm(true);
+          appliedQueryPrefillRef.current = true;
+        }
+      } else if (!paramSchedule && !paramTraining) {
+        setFilterTeamId(paramTeam);
+      }
+    }
+  }, [canManageTrainings, schedulableTeams, searchParams, teams]);
+
+  // Rola suavemente até a sessão focada quando carregada
+  useEffect(() => {
+    if (!focusedTrainingId || loading) return;
+    const el = document.getElementById(`training-card-${focusedTrainingId}`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  }, [focusedTrainingId, loading, trainings.length]);
+
   const rosterByTeamId = useMemo(() => {
     const map = new Map<string, TeamMembership[]>();
     memberships.forEach((m) => {
@@ -239,11 +283,22 @@ export function TrainingsPage() {
     return { upcomingTrainings: upcoming, pastTrainings: past };
   }, [filteredTrainings]);
 
+  const focusTrainingSession = (id: string) => {
+    setFilterTeamId('all');
+    setFocusedTrainingId(id);
+    setSearchParams({ training: id }, { replace: true });
+    setTimeout(() => {
+      const el = document.getElementById(`training-card-${id}`);
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }, 80);
+  };
+
   const handleScheduleTraining = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!firebaseUser || !teamId || !title.trim() || !datePart || !timePart) return;
+    if (scheduling || !firebaseUser || !teamId || !title.trim() || !datePart || !timePart) return;
     setErrorMsg('');
     setFeedback('');
+    setDuplicateTrainingId(null);
 
     const combined = new Date(`${datePart}T${timePart}`);
     if (Number.isNaN(combined.getTime())) {
@@ -251,13 +306,38 @@ export function TrainingsPage() {
       return;
     }
 
+    // Proteção contra duplicidade em reenvio ou clique repetido (mesma equipe, título e janela ±5 min)
+    const dupCheck = isDuplicateTrainingCandidate(
+      trainings.map((tr) => ({
+        id: tr.id,
+        teamId: tr.teamId,
+        title: tr.title,
+        scheduledAtMs: toMillis(tr.scheduledAt),
+        status: tr.status,
+      })),
+      {
+        teamId,
+        title: title.trim(),
+        scheduledAtMs: combined.getTime(),
+      }
+    );
+
+    if (dupCheck.duplicate && dupCheck.existingId) {
+      setDuplicateTrainingId(dupCheck.existingId);
+      setErrorMsg(
+        'Já existe um treino agendado com o mesmo título e horário para esta equipe. Abra a sessão existente para evitar duplicidade.'
+      );
+      return;
+    }
+
     const teamObj = teams.find((t) => t.id === teamId);
+    const cleanTitle = title.trim().slice(0, 100);
     setScheduling(true);
     try {
-      await addDoc(collection(db, 'trainings'), {
+      const createdRef = await addDoc(collection(db, 'trainings'), {
         teamId,
         teamName: teamObj?.name || teamId,
-        title: title.trim().slice(0, 100),
+        title: cleanTitle,
         objectives: objectives.trim().slice(0, 1500),
         scheduledAt: Timestamp.fromDate(combined),
         durationMinutes: Math.max(15, Math.min(360, Number(durationMinutes) || 90)),
@@ -271,7 +351,16 @@ export function TrainingsPage() {
       setDatePart('');
       setTimePart('20:00');
       setShowScheduleForm(false);
-      setFeedback(`Treino agendado para ${teamObj?.name || teamId}.`);
+      setFilterTeamId('all');
+      setFocusedTrainingId(createdRef.id);
+      setCreatedTrainingBanner({
+        id: createdRef.id,
+        teamId,
+        teamName: teamObj?.name || teamId,
+        title: cleanTitle,
+      });
+      setSearchParams({ training: createdRef.id }, { replace: true });
+      setFeedback(`Treino "${cleanTitle}" agendado para ${teamObj?.name || teamId}.`);
     } catch (err) {
       console.error('Erro ao agendar treinamento:', err);
       setErrorMsg('Não foi possível agendar o treinamento. Verifique suas permissões na equipe.');
@@ -412,11 +501,18 @@ export function TrainingsPage() {
       });
     }
 
+    const isFocused = focusedTrainingId === tr.id;
+
     return (
       <article
         key={tr.id}
-        className={`bg-[#15151A] border rounded-lg p-5 space-y-4 ${
-          isUpcoming ? 'border-white/12' : 'border-white/6 opacity-85'
+        id={`training-card-${tr.id}`}
+        className={`bg-[#15151A] border rounded-lg p-5 space-y-4 transition-colors ${
+          isFocused
+            ? 'border-[#DC172B] ring-1 ring-[#DC172B]/35'
+            : isUpcoming
+              ? 'border-white/12'
+              : 'border-white/6 opacity-85'
         }`}
       >
         <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
@@ -578,6 +674,63 @@ export function TrainingsPage() {
 
       <AdminFeedbackBanner tone="success" message={feedback} onDismiss={() => setFeedback('')} />
       <AdminFeedbackBanner tone="error" message={errorMsg} onDismiss={() => setErrorMsg('')} />
+
+      {duplicateTrainingId && (
+        <div className="bg-[#15151A] border border-amber-500/45 rounded-lg p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+          <p className="text-[#E4E4E7]">
+            Sessão equivalente já registrada para esta equipe. Abra o treino existente para revisar confirmações ou ajustar a chamada.
+          </p>
+          <button
+            type="button"
+            onClick={() => {
+              focusTrainingSession(duplicateTrainingId);
+              setDuplicateTrainingId(null);
+              setShowScheduleForm(false);
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 min-h-[38px] rounded-md bg-[#202027] hover:bg-[#DC172B] text-white font-semibold shrink-0"
+          >
+            Abrir sessão existente
+            <ArrowRight className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
+
+      {createdTrainingBanner && (
+        <div className="bg-[#15151A] border border-emerald-500/45 rounded-lg p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+          <div className="space-y-0.5">
+            <p className="font-semibold text-white">
+              Sessão agendada: {createdTrainingBanner.title}
+            </p>
+            <p className="text-[#A1A1AA]">
+              Equipe: {createdTrainingBanner.teamName} · Confirmações do elenco e chamada técnica já disponíveis abaixo.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => focusTrainingSession(createdTrainingBanner.id)}
+              className="inline-flex items-center gap-1.5 px-3.5 min-h-[38px] rounded-md bg-[#DC172B] hover:bg-[#EF3340] text-white font-semibold"
+            >
+              Ver sessão agendada
+              <ArrowRight className="w-3.5 h-3.5" />
+            </button>
+            <Link
+              to={`/painel/organizacao?tab=teams&team=${encodeURIComponent(createdTrainingBanner.teamId)}`}
+              className="inline-flex items-center gap-1.5 px-3 min-h-[38px] rounded-md bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-[#E4E4E7] font-medium"
+            >
+              Voltar ao elenco
+            </Link>
+            <button
+              type="button"
+              onClick={() => setCreatedTrainingBanner(null)}
+              aria-label="Fechar atalho da sessão"
+              className="p-1.5 text-[#A1A1AA] hover:text-white"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Formulário sob demanda: Agendar treino */}
       {showScheduleForm && canManageTrainings && schedulableTeams.length > 0 && (

@@ -410,18 +410,23 @@ export function DashboardPage() {
       trackerState.data.length > 0
     ) {
       const count = trackerState.data.length;
+      const firstCand = trackerState.data[0];
+      const validationTarget =
+        count === 1 && firstCand.matchId
+          ? `/painel/competitivo?tab=validation&match=${encodeURIComponent(firstCand.matchId)}`
+          : '/painel/competitivo?tab=validation';
       items.push({
         id: 'tracker-validation',
         title: 'Resultados aguardando validação no Match Tracker',
         detail:
           count === 1
-            ? `${trackerState.data[0].teamAName} × ${trackerState.data[0].teamBName} aguarda confirmação administrativa.`
+            ? `${firstCand.teamAName} × ${firstCand.teamBName} aguarda confirmação administrativa.`
             : `${count} batalhas detectadas exigem confirmação manual antes de contar no placar.`,
         count,
         countLabel: count === 1 ? '1 resultado' : `${count} resultados`,
         severity: 'high',
-        actionLabel: 'Validar resultados',
-        to: '/painel/competitivo?tab=validation',
+        actionLabel: count === 1 ? 'Revisar resultado' : 'Validar resultados',
+        to: validationTarget,
       });
     }
 
@@ -431,18 +436,23 @@ export function DashboardPage() {
       liveMatchesState.data.length > 0
     ) {
       const count = liveMatchesState.data.length;
+      const firstMatch = liveMatchesState.data[0];
+      const matchTarget =
+        count === 1 && firstMatch.id
+          ? `/painel/competitivo?tab=matches&match=${encodeURIComponent(firstMatch.id)}`
+          : '/painel/competitivo?tab=matches';
       items.push({
         id: 'live-matches',
         title: 'Confrontos em andamento sem encerramento',
         detail:
           count === 1
-            ? `${liveMatchesState.data[0].teamName} × ${liveMatchesState.data[0].opponentName} ainda está em aberto.`
+            ? `${firstMatch.teamAName || firstMatch.teamName} × ${firstMatch.teamBName || firstMatch.opponentName} ainda está em aberto.`
             : `${count} partidas em andamento aguardam fechamento do placar oficial.`,
         count,
         countLabel: count === 1 ? '1 partida' : `${count} partidas`,
         severity: 'medium',
-        actionLabel: 'Atualizar placares',
-        to: '/painel/competitivo?tab=matches',
+        actionLabel: count === 1 ? 'Abrir confronto' : 'Atualizar placares',
+        to: matchTarget,
       });
     }
 

@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { FieldValue, Timestamp, type Firestore } from 'firebase-admin/firestore';
 import { getAdminServices } from './firebaseAdmin.ts';
 import { isAdminOnlyProfile } from '../src/lib/memberEligibility.ts';
+import { resolveProfileAvatarUrl } from '../src/lib/profileMedia.ts';
 
 const DEFAULT_SYNC_INTERVAL_HOURS = 6;
 const LOCK_LEASE_MS = 10 * 60 * 1000; // 10 min lease against crashed workers
@@ -2295,4 +2296,569 @@ export async function getBrawlAutomationPipeline(
     stages,
   };
 }
+
+// =============================================================================
+// ETAPA 5: CENTRAL DO CLUBE NXF (INSPIRADA NO BRAWLIFY)
+// =============================================================================
+
+export type ClubHubPeriod = '7d' | '30d' | '90d' | 'all';
+
+function tsToMs(val: unknown): number {
+  if (!val) return 0;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+  if (val instanceof Date) return val.getTime();
+  if (
+    typeof val === 'object' &&
+    val !== null &&
+    'toMillis' in val &&
+    typeof (val as { toMillis: () => number }).toMillis === 'function'
+  ) {
+    return (val as { toMillis: () => number }).toMillis();
+  }
+  if (
+    typeof val === 'object' &&
+    val !== null &&
+    'seconds' in val &&
+    typeof (val as { seconds: number }).seconds === 'number'
+  ) {
+    return (val as { seconds: number }).seconds * 1000;
+  }
+  if (typeof val === 'string') {
+    const parsed = parseBrawlBattleTimeMs(val);
+    return parsed || (Number.isFinite(Date.parse(val)) ? Date.parse(val) : 0);
+  }
+  return 0;
+}
+
+const TEAM_ROLE_ORDER: Record<string, number> = {
+  manager: 1,
+  coach: 2,
+  analyst: 3,
+  starter: 4,
+  reserve: 5,
+};
+
+const MIN_RECOMMENDED_PREP_BATTLES = 3;
+
+export interface ClubHubOverviewOptions {
+  teamId?: string;
+  period?: ClubHubPeriod;
+  mode?: string;
+  map?: string;
+  nowMs?: number;
+}
+
+/**
+ * Consolida a Central do Clube NXF conectando elenco, agenda (próximo treino e partida),
+ * preparação de treino com filtros reais (período/modo/mapa), resultados oficiais vs Battlelog
+ * e estado de sincronização com a Supercell preservando os últimos dados confirmados.
+ */
+export async function getClubHubOverview(
+  db: Firestore,
+  options?: ClubHubOverviewOptions,
+  deps?: Partial<BrawlServiceDeps>
+) {
+  const nowMs = options?.nowMs ?? deps?.nowMs?.() ?? Date.now();
+  const periodRaw = String(options?.period || 'all').trim();
+  const period: ClubHubPeriod =
+    periodRaw === '7d' || periodRaw === '30d' || periodRaw === '90d' || periodRaw === 'all'
+      ? periodRaw
+      : 'all';
+  const modeFilter = String(options?.mode || 'all').trim();
+  const mapFilter = String(options?.map || 'all').trim();
+
+  const [
+    syncStatus,
+    teamsSnap,
+    membershipsSnap,
+    profilesSnap,
+    statsSnap,
+    trainingsSnap,
+    matchesSnap,
+    battlesSnap,
+    pendingCandSnap,
+  ] = await Promise.all([
+    getBrawlSyncStatus({ ...deps, db }),
+    db.collection('teams').where('active', '==', true).limit(50).get(),
+    db.collection('teamMemberships').where('status', '==', 'active').limit(500).get(),
+    db.collection('publicProfiles').limit(300).get(),
+    db.collection('playerStats').limit(300).get(),
+    db.collection('trainings').limit(200).get(),
+    db.collection('matches').limit(150).get(),
+    db.collection('brawlBattles').limit(500).get(),
+    db.collection('matchTrackerCandidates').where('status', '==', 'pending_review').limit(100).get(),
+  ]);
+
+  const profileByUid = new Map<string, Record<string, unknown>>();
+  const profileByTag = new Map<string, { uid: string; nickname: string }>();
+  for (const d of profilesSnap.docs) {
+    const data = d.data() || {};
+    profileByUid.set(d.id, data);
+    const normTag = normalizeBrawlTag(data.brawlTag);
+    if (normTag) {
+      profileByTag.set(normTag, {
+        uid: d.id,
+        nickname: String(data.nickname || d.id),
+      });
+    }
+  }
+
+  const statsByUid = new Map<string, Record<string, unknown>>();
+  for (const d of statsSnap.docs) {
+    const data = d.data() || {};
+    statsByUid.set(d.id, data);
+    const normTag = normalizeBrawlTag(data.brawlTag);
+    if (normTag && !profileByTag.has(normTag)) {
+      const prof = profileByUid.get(d.id);
+      profileByTag.set(normTag, {
+        uid: d.id,
+        nickname: String(prof?.nickname || d.id),
+      });
+    }
+  }
+
+  const allBattles: ParsedBrawlBattle[] = battlesSnap.docs
+    .map((d) => {
+      const data = d.data() || {};
+      const bt = String(data.battleTime || '');
+      const btMs = Number(data.battleTimeMs || 0) || parseBrawlBattleTimeMs(bt);
+      return {
+        battleId: String(data.battleId || d.id),
+        battleTime: bt,
+        battleTimeMs: btMs,
+        mode: String(data.mode || 'unknown'),
+        map: String(data.map || 'Desconhecido'),
+        battleType: String(data.battleType || 'unknown'),
+        duration: typeof data.duration === 'number' ? data.duration : null,
+        starPlayerTag: data.starPlayerTag ? String(data.starPlayerTag) : null,
+        teams: Array.isArray(data.teams) ? (data.teams as BrawlBattlePlayer[][]) : [],
+        participantTags: Array.isArray(data.participantTags) ? (data.participantTags as string[]) : [],
+        perspectives:
+          (data.perspectives as Record<string, 'victory' | 'defeat' | 'draw' | 'unknown'>) || {},
+        sourceTag: '',
+        sourceResult: 'unknown' as const,
+      };
+    })
+    .sort((a, b) => b.battleTimeMs - a.battleTimeMs);
+
+  // Pendências por matchId
+  const pendingByMatchId = new Map<string, number>();
+  for (const d of pendingCandSnap.docs) {
+    const mid = String(d.data()?.matchId || '');
+    if (!mid) continue;
+    pendingByMatchId.set(mid, (pendingByMatchId.get(mid) || 0) + 1);
+  }
+
+  // Próximo treino agendado
+  const upcomingTrainings = trainingsSnap.docs
+    .map((d) => {
+      const data = d.data() || {};
+      const scheduledMs = tsToMs(data.scheduledAt);
+      return {
+        id: d.id,
+        teamId: String(data.teamId || ''),
+        teamName: String(data.teamName || data.teamId || ''),
+        title: String(data.title || 'Treino'),
+        status: String(data.status || 'scheduled'),
+        scheduledMs,
+        scheduledAtIso: formatTs(data.scheduledAt),
+        durationMinutes: typeof data.durationMinutes === 'number' ? data.durationMinutes : null,
+      };
+    })
+    .filter(
+      (tr) =>
+        tr.status !== 'cancelled' &&
+        tr.status !== 'completed' &&
+        tr.scheduledMs >= nowMs - 2 * 3600 * 1000
+    )
+    .sort((a, b) => a.scheduledMs - b.scheduledMs);
+
+  const nextTraining = upcomingTrainings[0]
+    ? {
+        id: upcomingTrainings[0].id,
+        teamId: upcomingTrainings[0].teamId,
+        teamName: upcomingTrainings[0].teamName,
+        title: upcomingTrainings[0].title,
+        scheduledAtIso: upcomingTrainings[0].scheduledAtIso,
+        durationMinutes: upcomingTrainings[0].durationMinutes,
+      }
+    : null;
+
+  // Partidas oficiais (próxima partida + resultados oficiais recentes)
+  const officialMatches = matchesSnap.docs
+    .map((d) => {
+      const data = d.data() || {};
+      const scheduledMs = tsToMs(data.scheduledAt);
+      const status = String(data.status || 'scheduled') as
+        | 'scheduled'
+        | 'live_manual'
+        | 'completed'
+        | 'cancelled';
+      return {
+        id: d.id,
+        origin: 'official_club' as const,
+        tournamentId: data.tournamentId ? String(data.tournamentId) : undefined,
+        tournamentName: String(data.tournamentName || 'Confronto oficial NXF'),
+        stage: data.stage ? String(data.stage) : undefined,
+        format: (data.format ? String(data.format) : 'MD3') as 'MD3' | 'MD5' | 'MD7',
+        teamAName: String(data.teamAName || data.teamName || 'NXF'),
+        teamBName: String(data.teamBName || data.opponentName || 'Adversário'),
+        nxfScore: Number(data.nxfScore ?? 0),
+        opponentScore: Number(data.opponentScore ?? 0),
+        status,
+        locked: Boolean(data.locked),
+        isPublic: data.isPublic !== false,
+        resultSource: data.resultSource ? String(data.resultSource) : 'manual',
+        confirmedAt: formatTs(data.confirmedAt),
+        confirmedBy: data.confirmedBy ? String(data.confirmedBy) : undefined,
+        winnerTeamId: data.winnerTeamId ? String(data.winnerTeamId) : undefined,
+        pendingValidationCount: pendingByMatchId.get(d.id) || 0,
+        scheduledAtIso: formatTs(data.scheduledAt),
+        scheduledMs,
+      };
+    })
+    .filter((m) => m.status !== 'cancelled');
+
+  const activeMatches = officialMatches
+    .filter((m) => m.status === 'live_manual' || m.status === 'scheduled')
+    .sort((a, b) => {
+      if (a.status === 'live_manual' && b.status !== 'live_manual') return -1;
+      if (b.status === 'live_manual' && a.status !== 'live_manual') return 1;
+      return a.scheduledMs - b.scheduledMs;
+    });
+
+  const nextMatch = activeMatches[0]
+    ? {
+        id: activeMatches[0].id,
+        origin: activeMatches[0].origin,
+        tournamentId: activeMatches[0].tournamentId,
+        tournamentName: activeMatches[0].tournamentName,
+        stage: activeMatches[0].stage,
+        format: activeMatches[0].format,
+        teamAName: activeMatches[0].teamAName,
+        teamBName: activeMatches[0].teamBName,
+        nxfScore: activeMatches[0].nxfScore,
+        opponentScore: activeMatches[0].opponentScore,
+        status: activeMatches[0].status,
+        locked: activeMatches[0].locked,
+        isPublic: activeMatches[0].isPublic,
+        resultSource: activeMatches[0].resultSource,
+        confirmedAt: activeMatches[0].confirmedAt,
+        confirmedBy: activeMatches[0].confirmedBy,
+        winnerTeamId: activeMatches[0].winnerTeamId,
+        pendingValidationCount: activeMatches[0].pendingValidationCount,
+        scheduledAtIso: activeMatches[0].scheduledAtIso,
+      }
+    : null;
+
+  const recentOfficialResults = officialMatches
+    .sort((a, b) => b.scheduledMs - a.scheduledMs)
+    .slice(0, 10)
+    .map(({ scheduledMs: _ms, ...rest }) => rest);
+
+  // Elencos por equipe ativa
+  const membershipsByTeam = new Map<string, Array<Record<string, unknown>>>();
+  for (const mDoc of membershipsSnap.docs) {
+    const data = mDoc.data() || {};
+    const tid = String(data.teamId || '');
+    if (!tid) continue;
+    const list = membershipsByTeam.get(tid) || [];
+    list.push(data);
+    membershipsByTeam.set(tid, list);
+  }
+
+  const teamSummaries = teamsSnap.docs
+    .map((tDoc) => {
+      const tData = tDoc.data() || {};
+      const roster = membershipsByTeam.get(tDoc.id) || [];
+      const memberTags = new Set<string>();
+      for (const mem of roster) {
+        const uid = String(mem.uid || '');
+        const prof = profileByUid.get(uid);
+        const stat = statsByUid.get(uid);
+        const tag = normalizeBrawlTag(prof?.brawlTag || stat?.brawlTag);
+        if (tag) memberTags.add(tag);
+      }
+
+      let analyzedBattles = 0;
+      if (memberTags.size > 0) {
+        for (const b of allBattles) {
+          if (b.participantTags.some((pt) => memberTags.has(normalizeBrawlTag(pt)))) {
+            analyzedBattles += 1;
+          }
+        }
+      }
+
+      return {
+        id: tDoc.id,
+        name: String(tData.name || tDoc.id),
+        category: String(tData.category || 'Principal'),
+        isPublic: tData.isPublic !== false,
+        rosterCount: roster.length,
+        analyzedBattles,
+      };
+    })
+    .sort((a, b) => b.analyzedBattles - a.analyzedBattles || a.name.localeCompare(b.name));
+
+  // Seleciona equipe solicitada (ou primeira com dados / primeira ativa)
+  const requestedTeamId = String(options?.teamId || '').trim();
+  const chosenSummary =
+    (requestedTeamId ? teamSummaries.find((t) => t.id === requestedTeamId) : null) ||
+    teamSummaries[0] ||
+    null;
+
+  // Janela de período para filtro de batalhas
+  const periodCutoffMs =
+    period === '7d'
+      ? nowMs - 7 * 24 * 3600 * 1000
+      : period === '30d'
+        ? nowMs - 30 * 24 * 3600 * 1000
+        : period === '90d'
+          ? nowMs - 90 * 24 * 3600 * 1000
+          : 0;
+
+  let availableModes: string[] = [];
+  let availableMaps: string[] = [];
+  let selectedTeam: {
+    id: string;
+    name: string;
+    category: string;
+    isPublic: boolean;
+    roster: Array<{
+      uid: string;
+      nickname: string;
+      avatarUrl: string | null;
+      roleInTeam: 'manager' | 'coach' | 'starter' | 'reserve' | 'analyst';
+      brawlTag: string | null;
+      trophies: number | null;
+      victories3v3: number | null;
+      lastSyncedAt: string | null;
+      analyzedBattles: number;
+      wins: number;
+      losses: number;
+      draws: number;
+      winRate: number;
+      topBrawlers: BrawlerStatSummary[];
+      topMaps: MapStatSummary[];
+      topModes: ModeStatSummary[];
+    }>;
+    analyzedBattles: number;
+    squadBattles: number;
+    wins: number;
+    losses: number;
+    draws: number;
+    winRate: number;
+    minRecommendedBattles: number;
+    sufficientData: boolean;
+    topMaps: MapStatSummary[];
+    topModes: ModeStatSummary[];
+    topBrawlers: BrawlerStatSummary[];
+  } | null = null;
+
+  if (chosenSummary) {
+    const rawRoster = (membershipsByTeam.get(chosenSummary.id) || []).slice().sort((a, b) => {
+      const ra = TEAM_ROLE_ORDER[String(a.roleInTeam || 'starter')] ?? 9;
+      const rb = TEAM_ROLE_ORDER[String(b.roleInTeam || 'starter')] ?? 9;
+      return ra - rb || String(a.nickname || '').localeCompare(String(b.nickname || ''));
+    });
+
+    const teamMemberTags: string[] = [];
+    for (const mem of rawRoster) {
+      const uid = String(mem.uid || '');
+      const prof = profileByUid.get(uid);
+      const stat = statsByUid.get(uid);
+      const tag = normalizeBrawlTag(prof?.brawlTag || stat?.brawlTag);
+      if (tag) teamMemberTags.push(tag);
+    }
+    const teamTagSet = new Set(teamMemberTags);
+
+    const periodTeamBattles = allBattles.filter((b) => {
+      if (periodCutoffMs > 0 && b.battleTimeMs > 0 && b.battleTimeMs < periodCutoffMs) {
+        return false;
+      }
+      return b.participantTags.some((pt) => teamTagSet.has(normalizeBrawlTag(pt)));
+    });
+
+    availableModes = Array.from(
+      new Set(periodTeamBattles.map((b) => b.mode).filter((m) => m && m !== 'unknown'))
+    ).sort();
+    availableMaps = Array.from(
+      new Set(
+        periodTeamBattles
+          .filter((b) => !modeFilter || modeFilter === 'all' || b.mode === modeFilter)
+          .map((b) => b.map)
+          .filter((mp) => mp && mp !== 'Desconhecido')
+      )
+    ).sort();
+
+    const filteredTeamBattles = periodTeamBattles.filter((b) => {
+      if (modeFilter && modeFilter !== 'all' && b.mode !== modeFilter) return false;
+      if (mapFilter && mapFilter !== 'all' && b.map !== mapFilter) return false;
+      return true;
+    });
+
+    const teamComputed = computeTeamAnalyticsFromBattles(
+      {
+        teamId: chosenSummary.id,
+        teamName: chosenSummary.name,
+        memberTags: teamMemberTags,
+      },
+      filteredTeamBattles
+    );
+
+    const rosterPlayers = rawRoster.map((mem) => {
+      const uid = String(mem.uid || '');
+      const prof = profileByUid.get(uid) || {};
+      const stat = statsByUid.get(uid) || {};
+      const nickname = String(prof.nickname || mem.nickname || uid);
+      const brawlTag = normalizeBrawlTag(prof.brawlTag || stat.brawlTag) || null;
+      const roleInTeam = (String(mem.roleInTeam || 'starter') as
+        | 'manager'
+        | 'coach'
+        | 'starter'
+        | 'reserve'
+        | 'analyst');
+
+      const computedPlayer = brawlTag
+        ? computePlayerAnalyticsFromBattles(
+            { uid, displayName: nickname, brawlTag },
+            filteredTeamBattles
+          )
+        : null;
+
+      return {
+        uid,
+        nickname,
+        // Preserva estritamente foto por upload interno (ignora links externos legados e sem banners)
+        avatarUrl: resolveProfileAvatarUrl(typeof prof.avatarUrl === 'string' ? prof.avatarUrl : null),
+        roleInTeam,
+        brawlTag,
+        trophies: typeof stat.trophies === 'number' ? stat.trophies : null,
+        victories3v3: typeof stat.victories3v3 === 'number' ? stat.victories3v3 : null,
+        lastSyncedAt: formatTs(stat.lastSyncedAt),
+        analyzedBattles: computedPlayer?.totalBattles ?? 0,
+        wins: computedPlayer?.wins ?? 0,
+        losses: computedPlayer?.losses ?? 0,
+        draws: computedPlayer?.draws ?? 0,
+        winRate: computedPlayer?.winRate ?? 0,
+        topBrawlers: (computedPlayer?.brawlerStats || []).slice(0, 5),
+        topMaps: (computedPlayer?.mapStats || []).slice(0, 5),
+        topModes: (computedPlayer?.modeStats || []).slice(0, 5),
+      };
+    });
+
+    selectedTeam = {
+      id: chosenSummary.id,
+      name: chosenSummary.name,
+      category: chosenSummary.category,
+      isPublic: chosenSummary.isPublic,
+      roster: rosterPlayers,
+      analyzedBattles: teamComputed.totalBattles,
+      squadBattles: teamComputed.squadBattles,
+      wins: teamComputed.wins,
+      losses: teamComputed.losses,
+      draws: teamComputed.draws,
+      winRate: teamComputed.winRate,
+      minRecommendedBattles: MIN_RECOMMENDED_PREP_BATTLES,
+      sufficientData: teamComputed.totalBattles >= MIN_RECOMMENDED_PREP_BATTLES,
+      topMaps: teamComputed.mapStats.slice(0, 8),
+      topModes: teamComputed.modeStats.slice(0, 6),
+      topBrawlers: teamComputed.brawlerStats.slice(0, 10),
+    };
+  }
+
+  // Batalhas recentes do Battlelog (claramente separadas dos resultados oficiais do clube)
+  const recentBattlelogBattles = allBattles
+    .filter((b) => {
+      if (periodCutoffMs > 0 && b.battleTimeMs > 0 && b.battleTimeMs < periodCutoffMs) {
+        return false;
+      }
+      if (modeFilter && modeFilter !== 'all' && b.mode !== modeFilter) return false;
+      if (mapFilter && mapFilter !== 'all' && b.map !== mapFilter) return false;
+      return true;
+    })
+    .slice(0, 15)
+    .map((b) => {
+      const matchedMembers: Array<{
+        uid?: string;
+        nickname: string;
+        tag: string;
+        brawlerName: string;
+      }> = [];
+      let primaryTag = '';
+      for (const side of b.teams) {
+        for (const p of side) {
+          const normTag = normalizeBrawlTag(p.tag);
+          const known = profileByTag.get(normTag);
+          if (known) {
+            if (!primaryTag) primaryTag = normTag;
+            matchedMembers.push({
+              uid: known.uid,
+              nickname: known.nickname,
+              tag: normTag,
+              brawlerName: p.brawlerName,
+            });
+          }
+        }
+      }
+
+      const outcome = primaryTag
+        ? resolvePlayerOutcomeInBattle(b, primaryTag)
+        : Object.values(b.perspectives || {}).find((v) => v !== 'unknown') || 'unknown';
+
+      return {
+        battleId: b.battleId,
+        origin: 'battlelog' as const,
+        battleTime: b.battleTime,
+        battleTimeMs: b.battleTimeMs,
+        mode: b.mode,
+        map: b.map,
+        battleType: b.battleType,
+        outcome,
+        matchedMembers,
+      };
+    });
+
+  // Data da última atualização confirmada
+  const candidateTimestamps = [
+    syncStatus.lastSuccessAt,
+    syncStatus.lastRunAt,
+    allBattles[0]?.battleTimeMs ? new Date(allBattles[0].battleTimeMs).toISOString() : null,
+  ].filter((t): t is string => Boolean(t));
+  candidateTimestamps.sort((a, b) => Date.parse(b) - Date.parse(a));
+  const lastUpdatedAt = candidateTimestamps[0] || null;
+
+  return {
+    ok: true as const,
+    generatedAt: new Date(nowMs).toISOString(),
+    lastUpdatedAt,
+    filters: {
+      teamId: chosenSummary?.id || null,
+      period,
+      mode: modeFilter || 'all',
+      map: mapFilter || 'all',
+      availableModes,
+      availableMaps,
+    },
+    syncStatus: {
+      isOperational: syncStatus.isOperational,
+      diagnosticCategory: syncStatus.diagnosticCategory,
+      lastSuccessAt: syncStatus.lastSuccessAt,
+      lastRunAt: syncStatus.lastRunAt,
+      lastHttpStatus: syncStatus.lastHttpStatus,
+      lastError: syncStatus.lastError,
+      nextAction: syncStatus.nextAction,
+    },
+    overview: {
+      nextTraining,
+      nextMatch,
+      pendingValidationTotal: pendingCandSnap.docs.length,
+      recentOfficialResults,
+      recentBattlelogBattles,
+    },
+    teams: teamSummaries,
+    selectedTeam,
+  };
+}
+
 

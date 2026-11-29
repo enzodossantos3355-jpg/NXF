@@ -6,6 +6,8 @@ export type UserRole =
   | 'player'
   | 'candidate';
 
+export type TeamMemberRole = 'manager' | 'coach' | 'starter' | 'reserve' | 'analyst';
+
 export type ProfileLayout = 'classic' | 'competitive' | 'minimal';
 
 export type ApplicationStage =
@@ -581,3 +583,195 @@ export interface BrawlSyncLog {
   durationMs: number;
   createdAt?: unknown;
 }
+
+export interface ApplicationOnboardingRecord {
+  applicationId: string;
+  uid: string;
+  code?: string;
+  displayName: string;
+  brawlTag?: string;
+  role: UserRole;
+  teamId?: string;
+  teamName?: string;
+  roleInTeam?: TeamMemberRole | 'none';
+  mode: 'created' | 'linked';
+  onboardedBy: string;
+  onboardedByLabel?: string;
+  onboardedAt?: string | null;
+}
+
+export interface ApplicationOnboardingMatchCandidate {
+  uid: string;
+  fullName: string;
+  displayName: string;
+  code: string;
+  brawlTag?: string;
+  brawlTagStatus?: UserPrivate['brawlTagStatus'];
+  roles: UserRole[];
+  teamIds: string[];
+  status: UserPrivate['status'];
+  matchReasons: Array<'uid' | 'brawlTag' | 'email'>;
+}
+
+export interface ApplicationOnboardingCheckResponse {
+  ok: true;
+  applicationId: string;
+  stage: ApplicationStage;
+  eligible: boolean;
+  reason?: string;
+  mode: 'already_onboarded' | 'new_account' | 'existing_match' | 'ambiguous';
+  existingOnboarding: ApplicationOnboardingRecord | null;
+  suggested: {
+    nick: string;
+    fullName: string;
+    brawlTag: string;
+    privateEmail: string;
+    teamId: string;
+    teamName: string;
+    role: UserRole;
+    roleInTeam: TeamMemberRole | 'none';
+    vacancyTitle: string;
+    vacancyRoleTarget: string;
+  };
+  matchedUsers: ApplicationOnboardingMatchCandidate[];
+}
+
+export interface ApplicationOnboardingSubmitResponse {
+  ok: true;
+  mode: 'created' | 'linked';
+  onboarding: ApplicationOnboardingRecord;
+  credentials?: {
+    uid: string;
+    code: string;
+    loginEmail: string;
+    temporaryPassword: string;
+  };
+}
+
+export type ClubHubPeriod = '7d' | '30d' | '90d' | 'all';
+
+export interface ClubHubTrainingPreview {
+  id: string;
+  teamId: string;
+  teamName: string;
+  title: string;
+  scheduledAtIso: string | null;
+  durationMinutes: number | null;
+}
+
+export interface ClubHubOfficialResult {
+  id: string;
+  origin: 'official_club';
+  tournamentId?: string;
+  tournamentName: string;
+  stage?: MatchStage;
+  format: MatchFormat;
+  teamAName: string;
+  teamBName: string;
+  nxfScore: number;
+  opponentScore: number;
+  status: Match['status'];
+  locked?: boolean;
+  isPublic: boolean;
+  resultSource?: Match['resultSource'];
+  confirmedAt?: string | null;
+  confirmedBy?: string;
+  winnerTeamId?: string;
+  pendingValidationCount: number;
+  scheduledAtIso: string | null;
+}
+
+export interface ClubHubBattlelogEntry {
+  battleId: string;
+  origin: 'battlelog';
+  battleTime: string;
+  battleTimeMs: number;
+  mode: string;
+  map: string;
+  battleType: string;
+  outcome: 'victory' | 'defeat' | 'draw' | 'unknown';
+  matchedMembers: Array<{
+    uid?: string;
+    nickname: string;
+    tag: string;
+    brawlerName: string;
+  }>;
+}
+
+export interface ClubHubRosterPlayer {
+  uid: string;
+  nickname: string;
+  avatarUrl: string | null;
+  roleInTeam: TeamMemberRole;
+  brawlTag: string | null;
+  trophies: number | null;
+  victories3v3: number | null;
+  lastSyncedAt: string | null;
+  analyzedBattles: number;
+  wins: number;
+  losses: number;
+  draws: number;
+  winRate: number;
+  topBrawlers: BrawlerStatSummary[];
+  topMaps: MapStatSummary[];
+  topModes: ModeStatSummary[];
+}
+
+export interface ClubHubTeamSummary {
+  id: string;
+  name: string;
+  category: string;
+  isPublic: boolean;
+  rosterCount: number;
+  analyzedBattles: number;
+}
+
+export interface ClubHubResponse {
+  ok: true;
+  generatedAt: string;
+  lastUpdatedAt: string | null;
+  filters: {
+    teamId: string | null;
+    period: ClubHubPeriod;
+    mode: string;
+    map: string;
+    availableModes: string[];
+    availableMaps: string[];
+  };
+  syncStatus: {
+    isOperational: boolean;
+    diagnosticCategory: string;
+    lastSuccessAt: string | null;
+    lastRunAt: string | null;
+    lastHttpStatus: number | null;
+    lastError: string | null;
+    nextAction: string;
+  };
+  overview: {
+    nextTraining: ClubHubTrainingPreview | null;
+    nextMatch: ClubHubOfficialResult | null;
+    pendingValidationTotal: number;
+    recentOfficialResults: ClubHubOfficialResult[];
+    recentBattlelogBattles: ClubHubBattlelogEntry[];
+  };
+  teams: ClubHubTeamSummary[];
+  selectedTeam: {
+    id: string;
+    name: string;
+    category: string;
+    isPublic: boolean;
+    roster: ClubHubRosterPlayer[];
+    analyzedBattles: number;
+    squadBattles: number;
+    wins: number;
+    losses: number;
+    draws: number;
+    winRate: number;
+    minRecommendedBattles: number;
+    sufficientData: boolean;
+    topMaps: MapStatSummary[];
+    topModes: ModeStatSummary[];
+    topBrawlers: BrawlerStatSummary[];
+  } | null;
+}
+

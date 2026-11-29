@@ -9,6 +9,7 @@ import {
   Pencil,
   Plus,
   Table2,
+  UserPlus,
   X,
 } from 'lucide-react';
 import {
@@ -24,6 +25,7 @@ import {
   where,
 } from 'firebase/firestore';
 import { db } from '../../lib/firebase';
+import { apiFetch } from '../../lib/apiClient';
 import { useAuth } from '../../context/AuthContext';
 import { formatFirestoreDate } from '../../lib/permissions';
 import {
@@ -37,10 +39,12 @@ import {
   AdminPageHeader,
   AdminTabs,
 } from '../../components/common/AdminUi';
+import { ApplicationOnboardingPanel } from '../../components/recruitment/ApplicationOnboardingPanel';
 import {
   BLUEPRINT_LIMITS,
   type Application,
   type ApplicationNote,
+  type ApplicationOnboardingRecord,
   type ApplicationStage,
   type Team,
   type Vacancy,
@@ -95,8 +99,44 @@ export function RecruitmentAdminPage() {
   const [notesDraft, setNotesDraft] = useState<Record<string, string>>({});
   const [savingNoteId, setSavingNoteId] = useState<string | null>(null);
 
+  // Etapa 5: conversão de candidatura aprovada em integrante (somente admin autorizado)
+  const canManageMembers =
+    capabilities.isPrimaryAdmin || capabilities.permissions.includes('users.manage');
+  const canScheduleTrainings =
+    capabilities.isPrimaryAdmin ||
+    capabilities.permissions.includes('teams.manage') ||
+    capabilities.permissions.includes('trainings.manage') ||
+    capabilities.isManager ||
+    capabilities.isCoach;
+  const [onboardingsByAppId, setOnboardingsByAppId] = useState<
+    Record<string, ApplicationOnboardingRecord>
+  >({});
+  const [onboardingTargetApp, setOnboardingTargetApp] = useState<Application | null>(null);
+
   const [feedback, setFeedback] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+
+  useEffect(() => {
+    if (!firebaseUser || !canManageMembers) {
+      setOnboardingsByAppId({});
+      return;
+    }
+    let active = true;
+    apiFetch<{ ok?: boolean; onboardings?: Record<string, ApplicationOnboardingRecord> }>(
+      '/api/admin/applications/onboardings'
+    )
+      .then((res) => {
+        if (active && res.onboardings) {
+          setOnboardingsByAppId(res.onboardings);
+        }
+      })
+      .catch(() => {
+        // Silencioso: o onboarding-check individual sempre valida no servidor antes de confirmar
+      });
+    return () => {
+      active = false;
+    };
+  }, [firebaseUser, canManageMembers]);
 
   useEffect(() => {
     if (!firebaseUser) return;
@@ -649,6 +689,27 @@ export function RecruitmentAdminPage() {
             </div>
           )}
 
+          {onboardingTargetApp && canManageMembers && (
+            <ApplicationOnboardingPanel
+              application={onboardingTargetApp}
+              teams={teams}
+              isPrimaryAdmin={capabilities.isPrimaryAdmin}
+              canScheduleTrainings={canScheduleTrainings}
+              onClose={() => setOnboardingTargetApp(null)}
+              onCompleted={(record) => {
+                setOnboardingsByAppId((prev) => ({
+                  ...prev,
+                  [record.applicationId]: record,
+                }));
+                setFeedback(
+                  record.mode === 'linked'
+                    ? `Conta existente "${record.displayName}" vinculada a partir da candidatura aprovada.`
+                    : `Integrante "${record.displayName}" cadastrado com sucesso a partir da candidatura aprovada.`
+                );
+              }}
+            />
+          )}
+
           {loading ? (
             <LoadingSkeleton rows={4} />
           ) : filteredApplications.length === 0 ? (
@@ -681,6 +742,7 @@ export function RecruitmentAdminPage() {
                     {filteredApplications.map((app) => {
                       const vac = vacancyById.get(app.vacancyId);
                       const isSelected = selectedApp?.id === app.id;
+                      const onboardingRecord = onboardingsByAppId[app.id];
                       return (
                         <tr
                           key={app.id}
@@ -704,11 +766,42 @@ export function RecruitmentAdminPage() {
                               {teamNameById.get(app.teamId) || app.teamId}
                             </p>
                           </td>
-                          <td className="p-3 text-white font-medium">
-                            {STAGE_LABEL_MAP[app.stage] || app.stage}
+                          <td className="p-3 space-y-0.5">
+                            <p className="text-white font-medium">
+                              {STAGE_LABEL_MAP[app.stage] || app.stage}
+                            </p>
+                            {onboardingRecord && (
+                              <p className="text-[11px] text-emerald-400 font-medium">
+                                Integrante {onboardingRecord.mode === 'linked' ? 'vinculado' : 'cadastrado'}
+                              </p>
+                            )}
                           </td>
                           <td className="p-3 text-right">
-                            <div className="inline-flex items-center gap-2">
+                            <div className="inline-flex flex-wrap items-center justify-end gap-2">
+                              {app.stage === 'aprovada' && canManageMembers && (
+                                onboardingRecord ? (
+                                  <Link
+                                    to={
+                                      onboardingRecord.teamId
+                                        ? `/painel/organizacao?tab=teams&team=${encodeURIComponent(onboardingRecord.teamId)}`
+                                        : '/painel/organizacao?tab=members'
+                                    }
+                                    className="inline-flex items-center gap-1 px-2.5 min-h-[34px] rounded bg-[#0D0D10] hover:bg-[#202027] border border-emerald-500/35 text-emerald-400 font-semibold"
+                                  >
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    Ver elenco
+                                  </Link>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setOnboardingTargetApp(app)}
+                                    className="inline-flex items-center gap-1 px-2.5 min-h-[34px] rounded bg-[#DC172B] hover:bg-[#EF3340] text-white font-semibold"
+                                  >
+                                    <UserPlus className="w-3.5 h-3.5" />
+                                    Cadastrar como integrante
+                                  </button>
+                                )
+                              )}
                               <button
                                 type="button"
                                 onClick={() =>
@@ -776,6 +869,47 @@ export function RecruitmentAdminPage() {
                     <p className="text-xs font-semibold text-white">Respostas do formulário</p>
                     {renderApplicationAnswers(selectedApp)}
                   </div>
+
+                  {selectedApp.stage === 'aprovada' && canManageMembers && (
+                    <div className="pt-3 border-t border-white/8 space-y-2">
+                      {onboardingsByAppId[selectedApp.id] ? (
+                        <div className="bg-[#0D0D10] border border-emerald-500/35 rounded-md p-3 space-y-2 text-xs">
+                          <p className="font-semibold text-emerald-400 flex items-center gap-1.5">
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            Integrante já{' '}
+                            {onboardingsByAppId[selectedApp.id].mode === 'linked'
+                              ? 'vinculado'
+                              : 'cadastrado'}
+                          </p>
+                          <p className="text-[#A1A1AA]">
+                            {onboardingsByAppId[selectedApp.id].displayName}
+                            {onboardingsByAppId[selectedApp.id].teamName
+                              ? ` · Equipe: ${onboardingsByAppId[selectedApp.id].teamName}`
+                              : ''}
+                          </p>
+                          <Link
+                            to={
+                              onboardingsByAppId[selectedApp.id].teamId
+                                ? `/painel/organizacao?tab=teams&team=${encodeURIComponent(onboardingsByAppId[selectedApp.id].teamId!)}`
+                                : '/painel/organizacao?tab=members'
+                            }
+                            className="inline-flex items-center gap-1.5 text-white hover:underline font-semibold"
+                          >
+                            Abrir no módulo Equipes e Integrantes
+                          </Link>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setOnboardingTargetApp(selectedApp)}
+                          className="w-full inline-flex items-center justify-center gap-2 px-4 min-h-[40px] rounded-md bg-[#DC172B] hover:bg-[#EF3340] text-xs font-semibold text-white"
+                        >
+                          <UserPlus className="w-4 h-4" />
+                          Cadastrar como integrante
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   {capabilities.canManageRecruitment && (
                     <div className="space-y-2 pt-3 border-t border-white/8">
@@ -855,6 +989,30 @@ export function RecruitmentAdminPage() {
                           >
                             {savingNoteId === app.id ? 'Salvando...' : 'Salvar nota'}
                           </button>
+                          {app.stage === 'aprovada' && canManageMembers && (
+                            onboardingsByAppId[app.id] ? (
+                              <Link
+                                to={
+                                  onboardingsByAppId[app.id].teamId
+                                    ? `/painel/organizacao?tab=teams&team=${encodeURIComponent(onboardingsByAppId[app.id].teamId!)}`
+                                    : '/painel/organizacao?tab=members'
+                                }
+                                className="w-full inline-flex items-center justify-center gap-1 min-h-[34px] px-2 py-1 bg-[#15151A] border border-emerald-500/35 rounded text-[11px] font-semibold text-emerald-400"
+                              >
+                                <CheckCircle2 className="w-3 h-3" />
+                                Integrante vinculado
+                              </Link>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setOnboardingTargetApp(app)}
+                                className="w-full inline-flex items-center justify-center gap-1 min-h-[34px] px-2 py-1 bg-[#DC172B] hover:bg-[#EF3340] rounded text-[11px] font-semibold text-white"
+                              >
+                                <UserPlus className="w-3 h-3" />
+                                Cadastrar como integrante
+                              </button>
+                            )
+                          )}
                           {app.stage !== 'aprovada' && app.stage !== 'rejeitada' && (
                             <select
                               value={app.stage}

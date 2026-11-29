@@ -21,10 +21,12 @@ import {
 import {
   getBrawlAutomationPipeline,
   getBrawlSyncStatus,
+  getClubHubOverview,
   getCompetitiveAnalyticsSummary,
   lookupBrawlPlayerByTag,
   syncBrawlStarsStats,
   testBrawlStarsApiConnection,
+  type ClubHubPeriod,
 } from './brawlStarsService.ts';
 import {
   getMatchTrackerStatus,
@@ -58,7 +60,10 @@ import {
   cancelPendingInvitation,
   createApprovedMember,
   deleteTeamSafely,
+  inspectApplicationOnboarding,
   inspectTeamDeletionImpact,
+  listApplicationOnboardings,
+  onboardApprovedApplication,
   removeActiveMember,
 } from './memberAdminService.ts';
 import { submitRecruitmentApplication } from './recruitmentService.ts';
@@ -705,6 +710,127 @@ export function createApiRouter() {
       }
 
       res.json(result);
+    }
+  );
+
+  // ===========================================================================
+  // Etapa 5: Da candidatura aprovada ao integrante / elenco (sem duplicidade)
+  // ===========================================================================
+  router.get(
+    '/admin/applications/onboardings',
+    requireAuth,
+    requireCapability((c) => c.isPrimaryAdmin || c.permissions.includes('users.manage')),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { db } = getAdminServices();
+      if (!db) {
+        res.status(503).json({ ok: false, error: 'Firebase Admin SDK indisponível.' });
+        return;
+      }
+
+      const result = await listApplicationOnboardings(db, {
+        uid: req.authContext!.uid,
+        displayName: req.authContext!.userDoc?.displayName || req.authContext!.uid,
+        capabilities: req.authContext!.capabilities,
+      });
+
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, error: result.error });
+        return;
+      }
+      res.json({ ok: true, onboardings: result.onboardings });
+    }
+  );
+
+  router.get(
+    '/admin/applications/:id/onboarding-check',
+    requireAuth,
+    requireCapability((c) => c.isPrimaryAdmin || c.permissions.includes('users.manage')),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { db } = getAdminServices();
+      if (!db) {
+        res.status(503).json({ ok: false, error: 'Firebase Admin SDK indisponível.' });
+        return;
+      }
+
+      const result = await inspectApplicationOnboarding(
+        db,
+        {
+          uid: req.authContext!.uid,
+          displayName: req.authContext!.userDoc?.displayName || req.authContext!.uid,
+          capabilities: req.authContext!.capabilities,
+        },
+        req.params.id
+      );
+
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, error: result.error });
+        return;
+      }
+      res.json(result);
+    }
+  );
+
+  router.post(
+    '/admin/applications/:id/onboard',
+    requireAuth,
+    requireCapability((c) => c.isPrimaryAdmin || c.permissions.includes('users.manage')),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { auth, db } = getAdminServices();
+      if (!auth || !db) {
+        res.status(503).json({ ok: false, error: 'Firebase Admin SDK indisponível.' });
+        return;
+      }
+
+      const body = (req.body || {}) as {
+        action?: 'create_new' | 'link_existing';
+        targetUid?: string;
+        fullName?: string;
+        displayName?: string;
+        email?: string;
+        code?: string;
+        brawlTag?: string;
+        role?: UserRole;
+        teamId?: string;
+        roleInTeam?: 'manager' | 'coach' | 'starter' | 'reserve' | 'analyst' | 'none';
+        confirmCreateDespiteMatch?: boolean;
+      };
+
+      const result = await onboardApprovedApplication(
+        db,
+        auth,
+        {
+          uid: req.authContext!.uid,
+          displayName: req.authContext!.userDoc?.displayName || req.authContext!.uid,
+          capabilities: req.authContext!.capabilities,
+        },
+        req.params.id,
+        {
+          action: body.action === 'link_existing' ? 'link_existing' : 'create_new',
+          targetUid: body.targetUid,
+          fullName: body.fullName,
+          displayName: body.displayName,
+          email: body.email,
+          code: body.code,
+          brawlTag: body.brawlTag,
+          role: body.role,
+          teamId: body.teamId,
+          roleInTeam: body.roleInTeam,
+          confirmCreateDespiteMatch: Boolean(body.confirmCreateDespiteMatch),
+        }
+      );
+
+      if (!result.ok) {
+        res.status(result.status).json({
+          ok: false,
+          code: result.code,
+          error: result.error,
+          onboarding: result.onboarding,
+          matchedUsers: result.matchedUsers,
+        });
+        return;
+      }
+
+      res.status(result.status).json(result);
     }
   );
 
@@ -1479,6 +1605,35 @@ export function createApiRouter() {
       }
       const summary = await getCompetitiveAnalyticsSummary(db);
       res.json({ ok: true, ...summary });
+    }
+  );
+
+  router.get(
+    '/brawl/club-hub',
+    requireAuth,
+    requireCapability((c) => c.isOfficialMember),
+    async (req: AuthenticatedRequest, res: Response) => {
+      const { db } = getAdminServices();
+      if (!db) {
+        res.status(503).json({ ok: false, error: 'Firebase Admin SDK indisponível.' });
+        return;
+      }
+      const rawPeriod = String(req.query.period || 'all');
+      const period: ClubHubPeriod =
+        rawPeriod === '7d' || rawPeriod === '30d' || rawPeriod === '90d' || rawPeriod === 'all'
+          ? rawPeriod
+          : 'all';
+      const teamId = typeof req.query.teamId === 'string' ? req.query.teamId.trim() : undefined;
+      const mode = typeof req.query.mode === 'string' ? req.query.mode.trim() : undefined;
+      const map = typeof req.query.map === 'string' ? req.query.map.trim() : undefined;
+
+      const hub = await getClubHubOverview(db, {
+        teamId: teamId || undefined,
+        period,
+        mode: mode || undefined,
+        map: map || undefined,
+      });
+      res.json(hub);
     }
   );
 

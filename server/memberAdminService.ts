@@ -16,6 +16,7 @@ import {
   isAdminOnlyProfile,
   validateBrawlTagFormat,
 } from '../src/lib/memberEligibility.ts';
+import { upsertTeamMembership } from './rosterService.ts';
 
 export interface MemberAdminActor {
   uid: string;
@@ -107,6 +108,13 @@ function generateMemberCode(): string {
 
 function generateSecureActivationPassword(): string {
   return `Nxf!${crypto.randomBytes(9).toString('base64url')}`;
+}
+
+function canManageMembers(capabilities: ServerCapabilities): boolean {
+  return (
+    capabilities.isPrimaryAdmin ||
+    capabilities.permissions.includes('users.manage')
+  );
 }
 
 /**
@@ -806,3 +814,777 @@ export async function deleteTeamSafely(
   await batch.commit();
   return { ok: true, status: 200, deleted: true, impact };
 }
+
+// =============================================================================
+// ETAPA 5: DA CANDIDATURA APROVADA AO INTEGRANTE / ELENCO
+// =============================================================================
+
+export interface ApplicationOnboardingRecordServer {
+  applicationId: string;
+  uid: string;
+  code?: string;
+  displayName: string;
+  brawlTag?: string;
+  role: UserRole;
+  teamId?: string;
+  teamName?: string;
+  roleInTeam?: TeamMemberRole | 'none';
+  mode: 'created' | 'linked';
+  onboardedBy: string;
+  onboardedByLabel?: string;
+  onboardedAt?: string | null;
+}
+
+export interface ApplicationOnboardingMatchCandidateServer {
+  uid: string;
+  fullName: string;
+  displayName: string;
+  code: string;
+  brawlTag?: string;
+  brawlTagStatus?: ServerUserPrivate['brawlTagStatus'];
+  roles: UserRole[];
+  teamIds: string[];
+  status: ServerUserPrivate['status'];
+  matchReasons: Array<'uid' | 'brawlTag' | 'email'>;
+}
+
+export interface ApplicationOnboardingCheckResult {
+  ok: boolean;
+  status: number;
+  error?: string;
+  applicationId?: string;
+  stage?: string;
+  eligible?: boolean;
+  reason?: string;
+  mode?: 'already_onboarded' | 'new_account' | 'existing_match' | 'ambiguous';
+  existingOnboarding?: ApplicationOnboardingRecordServer | null;
+  suggested?: {
+    nick: string;
+    fullName: string;
+    brawlTag: string;
+    privateEmail: string;
+    teamId: string;
+    teamName: string;
+    role: UserRole;
+    roleInTeam: TeamMemberRole | 'none';
+    vacancyTitle: string;
+    vacancyRoleTarget: string;
+  };
+  matchedUsers?: ApplicationOnboardingMatchCandidateServer[];
+}
+
+export interface OnboardApprovedApplicationInput {
+  action: 'create_new' | 'link_existing';
+  targetUid?: string;
+  fullName?: string;
+  displayName?: string;
+  email?: string;
+  code?: string;
+  brawlTag?: string;
+  role?: UserRole;
+  teamId?: string;
+  roleInTeam?: TeamMemberRole | 'none';
+  confirmCreateDespiteMatch?: boolean;
+}
+
+export interface OnboardApprovedApplicationResult {
+  ok: boolean;
+  status: number;
+  code?: string;
+  error?: string;
+  mode?: 'created' | 'linked';
+  onboarding?: ApplicationOnboardingRecordServer;
+  credentials?: {
+    uid: string;
+    code: string;
+    loginEmail: string;
+    temporaryPassword: string;
+  };
+  matchedUsers?: ApplicationOnboardingMatchCandidateServer[];
+}
+
+function formatOnboardingTs(val: unknown): string | null {
+  if (!val) return null;
+  if (
+    typeof val === 'object' &&
+    val !== null &&
+    'toDate' in val &&
+    typeof (val as { toDate: () => Date }).toDate === 'function'
+  ) {
+    return (val as { toDate: () => Date }).toDate().toISOString();
+  }
+  if (val instanceof Date) return val.toISOString();
+  if (typeof val === 'string') return val;
+  return null;
+}
+
+function extractPrivateEmailFromAnswers(answers: unknown): string {
+  if (!answers || typeof answers !== 'object') return '';
+  const map = answers as Record<string, unknown>;
+  for (const [key, val] of Object.entries(map)) {
+    const k = key.toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g, '');
+    if (k === 'e-mail' || k === 'email' || k.includes('e-mail') || k.includes('email')) {
+      const candidate = String(val || '').trim().toLowerCase();
+      if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(candidate)) {
+        return candidate;
+      }
+    }
+  }
+  return '';
+}
+
+function inferSuggestedRoleFromVacancy(roleTarget: string): {
+  role: UserRole;
+  roleInTeam: TeamMemberRole;
+} {
+  const clean = roleTarget
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  if (clean.includes('gestor') || clean.includes('manager')) {
+    return { role: 'manager', roleInTeam: 'manager' };
+  }
+  if (clean.includes('tecnico') || clean.includes('coach') || clean.includes('treinador')) {
+    return { role: 'coach', roleInTeam: 'coach' };
+  }
+  if (clean.includes('analista') || clean.includes('analyst')) {
+    return { role: 'coach', roleInTeam: 'analyst' };
+  }
+  if (clean.includes('reserva') || clean.includes('reserve')) {
+    return { role: 'player', roleInTeam: 'reserve' };
+  }
+  return { role: 'player', roleInTeam: 'starter' };
+}
+
+async function findMatchingUserAccountsForApplication(
+  db: Firestore,
+  params: {
+    applicantUid?: string;
+    brawlTag?: string;
+    email?: string;
+  }
+): Promise<ApplicationOnboardingMatchCandidateServer[]> {
+  const byUid = new Map<
+    string,
+    {
+      data: ServerUserPrivate;
+      reasons: Set<'uid' | 'brawlTag' | 'email'>;
+    }
+  >();
+
+  const register = (uid: string, data: ServerUserPrivate, reason: 'uid' | 'brawlTag' | 'email') => {
+    const existing = byUid.get(uid);
+    if (existing) {
+      existing.reasons.add(reason);
+    } else {
+      byUid.set(uid, { data, reasons: new Set([reason]) });
+    }
+  };
+
+  const applicantUid = String(params.applicantUid || '').trim();
+  const tagCheck = params.brawlTag ? validateBrawlTagFormat(params.brawlTag) : { valid: false, normalized: '' };
+  const normalizedTag = tagCheck.valid ? tagCheck.normalized : '';
+  const cleanEmail = String(params.email || '').trim().toLowerCase();
+
+  const queries: Array<Promise<void>> = [];
+
+  if (applicantUid && isValidId(applicantUid) && !applicantUid.startsWith('pub_')) {
+    queries.push(
+      db
+        .doc(`users/${applicantUid}`)
+        .get()
+        .then((snap) => {
+          if (snap.exists) {
+            register(snap.id, snap.data() as ServerUserPrivate, 'uid');
+          }
+        })
+    );
+  }
+
+  if (normalizedTag) {
+    queries.push(
+      db
+        .collection('users')
+        .where('brawlTag', '==', normalizedTag)
+        .limit(10)
+        .get()
+        .then((snap) => {
+          snap.docs.forEach((d) => {
+            register(d.id, d.data() as ServerUserPrivate, 'brawlTag');
+          });
+        })
+    );
+  }
+
+  if (cleanEmail && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+    queries.push(
+      db
+        .collection('users')
+        .where('email', '==', cleanEmail)
+        .limit(10)
+        .get()
+        .then((snap) => {
+          snap.docs.forEach((d) => {
+            register(d.id, d.data() as ServerUserPrivate, 'email');
+          });
+        })
+    );
+  }
+
+  await Promise.all(queries);
+
+  return Array.from(byUid.entries())
+    .map(([uid, entry]) => ({
+      uid,
+      fullName: String(entry.data.fullName || entry.data.displayName || uid),
+      displayName: String(entry.data.displayName || uid),
+      code: String(entry.data.code || ''),
+      brawlTag: entry.data.brawlTag ? String(entry.data.brawlTag) : undefined,
+      brawlTagStatus: entry.data.brawlTagStatus,
+      roles: Array.isArray(entry.data.roles) ? entry.data.roles : [],
+      teamIds: Array.isArray(entry.data.teamIds) ? entry.data.teamIds : [],
+      status: entry.data.status || 'active',
+      matchReasons: Array.from(entry.reasons),
+    }))
+    .sort((a, b) => b.matchReasons.length - a.matchReasons.length);
+}
+
+function serializeOnboardingDoc(
+  applicationId: string,
+  data: Record<string, unknown>
+): ApplicationOnboardingRecordServer {
+  return {
+    applicationId,
+    uid: String(data.uid || ''),
+    code: data.code ? String(data.code) : undefined,
+    displayName: String(data.displayName || ''),
+    brawlTag: data.brawlTag ? String(data.brawlTag) : undefined,
+    role: (data.role as UserRole) || 'player',
+    teamId: data.teamId ? String(data.teamId) : undefined,
+    teamName: data.teamName ? String(data.teamName) : undefined,
+    roleInTeam: (data.roleInTeam as TeamMemberRole | 'none' | undefined) || undefined,
+    mode: data.mode === 'linked' ? 'linked' : 'created',
+    onboardedBy: String(data.onboardedBy || ''),
+    onboardedByLabel: data.onboardedByLabel ? String(data.onboardedByLabel) : undefined,
+    onboardedAt: formatOnboardingTs(data.onboardedAt),
+  };
+}
+
+/**
+ * Lista todos os vínculos já realizados entre candidaturas aprovadas e integrantes.
+ * Restrito a administradores com permissão users.manage ou primary_admin.
+ */
+export async function listApplicationOnboardings(
+  db: Firestore,
+  actor: MemberAdminActor
+): Promise<{ ok: boolean; status: number; error?: string; onboardings?: Record<string, ApplicationOnboardingRecordServer> }> {
+  if (!canManageMembers(actor.capabilities)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Apenas Administrador Principal ou Administrador Delegado com users.manage pode consultar cadastros de candidaturas.',
+    };
+  }
+
+  const snap = await db.collection('applicationOnboardings').limit(500).get();
+  const onboardings: Record<string, ApplicationOnboardingRecordServer> = {};
+  for (const docSnap of snap.docs) {
+    onboardings[docSnap.id] = serializeOnboardingDoc(docSnap.id, docSnap.data() || {});
+  }
+  return { ok: true, status: 200, onboardings };
+}
+
+/**
+ * Inspeciona uma candidatura aprovada para pré-preencher o cadastro/vínculo de integrante,
+ * detectando conta já vinculada, conta existente inequívoca ou ambiguidade entre contas.
+ */
+export async function inspectApplicationOnboarding(
+  db: Firestore,
+  actor: MemberAdminActor,
+  applicationIdRaw: string
+): Promise<ApplicationOnboardingCheckResult> {
+  if (!canManageMembers(actor.capabilities)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Apenas Administrador Principal ou Administrador Delegado com users.manage pode cadastrar integrantes a partir de candidaturas.',
+    };
+  }
+
+  const applicationId = String(applicationIdRaw || '').trim();
+  if (!isValidId(applicationId)) {
+    return { ok: false, status: 400, error: 'ID de candidatura inválido.' };
+  }
+
+  const [appSnap, onboardingSnap] = await Promise.all([
+    db.doc(`applications/${applicationId}`).get(),
+    db.doc(`applicationOnboardings/${applicationId}`).get(),
+  ]);
+
+  if (!appSnap.exists) {
+    return { ok: false, status: 404, error: 'Candidatura não encontrada.' };
+  }
+
+  const appData = appSnap.data() || {};
+  const stage = String(appData.stage || 'recebida');
+  const vacancyId = String(appData.vacancyId || '');
+  const teamId = String(appData.teamId || '');
+
+  const [vacancySnap, teamSnap] = await Promise.all([
+    vacancyId && isValidId(vacancyId) ? db.doc(`vacancies/${vacancyId}`).get() : Promise.resolve(null),
+    teamId && isValidId(teamId) ? db.doc(`teams/${teamId}`).get() : Promise.resolve(null),
+  ]);
+
+  const vacancyData = vacancySnap && vacancySnap.exists ? vacancySnap.data() || {} : {};
+  const teamData = teamSnap && teamSnap.exists ? teamSnap.data() || {} : {};
+
+  const suggestedNick = String(appData.applicantName || '').trim().slice(0, 32);
+  const tagCheck = validateBrawlTagFormat(String(appData.brawlTag || ''));
+  const suggestedBrawlTag = tagCheck.valid ? tagCheck.normalized : String(appData.brawlTag || '').trim().toUpperCase();
+  const privateEmail = extractPrivateEmailFromAnswers(appData.answers);
+  const vacancyRoleTarget = String(vacancyData.roleTarget || '');
+  const inferred = inferSuggestedRoleFromVacancy(vacancyRoleTarget);
+
+  const suggested = {
+    nick: suggestedNick,
+    fullName: suggestedNick,
+    brawlTag: suggestedBrawlTag,
+    privateEmail,
+    teamId: teamId || String(vacancyData.teamId || ''),
+    teamName: String(teamData.name || vacancyData.teamName || teamId || ''),
+    role: inferred.role,
+    roleInTeam: inferred.roleInTeam as TeamMemberRole | 'none',
+    vacancyTitle: String(vacancyData.title || ''),
+    vacancyRoleTarget,
+  };
+
+  if (onboardingSnap.exists) {
+    return {
+      ok: true,
+      status: 200,
+      applicationId,
+      stage,
+      eligible: false,
+      reason: 'Esta candidatura já foi convertida ou vinculada a um integrante.',
+      mode: 'already_onboarded',
+      existingOnboarding: serializeOnboardingDoc(applicationId, onboardingSnap.data() || {}),
+      suggested,
+      matchedUsers: [],
+    };
+  }
+
+  if (stage !== 'aprovada') {
+    return {
+      ok: true,
+      status: 200,
+      applicationId,
+      stage,
+      eligible: false,
+      reason: 'Somente candidaturas na etapa "Aprovada" podem ser convertidas em integrante.',
+      mode: 'new_account',
+      existingOnboarding: null,
+      suggested,
+      matchedUsers: [],
+    };
+  }
+
+  const matchedUsers = await findMatchingUserAccountsForApplication(db, {
+    applicantUid: String(appData.applicantUid || ''),
+    brawlTag: suggestedBrawlTag,
+    email: privateEmail,
+  });
+
+  const mode: 'new_account' | 'existing_match' | 'ambiguous' =
+    matchedUsers.length === 0
+      ? 'new_account'
+      : matchedUsers.length === 1
+        ? 'existing_match'
+        : 'ambiguous';
+
+  return {
+    ok: true,
+    status: 200,
+    applicationId,
+    stage,
+    eligible: true,
+    mode,
+    existingOnboarding: null,
+    suggested,
+    matchedUsers,
+  };
+}
+
+/**
+ * Converte uma candidatura aprovada em integrante (criando conta pelo fluxo seguro existente
+ * ou vinculando uma conta existente sem duplicidade) e registra vínculo em `applicationOnboardings/{applicationId}`.
+ */
+export async function onboardApprovedApplication(
+  db: Firestore,
+  auth: Auth,
+  actor: MemberAdminActor,
+  applicationIdRaw: string,
+  input: OnboardApprovedApplicationInput
+): Promise<OnboardApprovedApplicationResult> {
+  if (!canManageMembers(actor.capabilities)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Apenas Administrador Principal ou Administrador Delegado com users.manage pode cadastrar integrantes a partir de candidaturas.',
+    };
+  }
+
+  const applicationId = String(applicationIdRaw || '').trim();
+  if (!isValidId(applicationId)) {
+    return { ok: false, status: 400, error: 'ID de candidatura inválido.' };
+  }
+
+  const inspection = await inspectApplicationOnboarding(db, actor, applicationId);
+  if (!inspection.ok) {
+    return { ok: false, status: inspection.status, error: inspection.error };
+  }
+
+  if (inspection.mode === 'already_onboarded' && inspection.existingOnboarding) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'ALREADY_ONBOARDED',
+      error: 'Esta candidatura já foi cadastrada ou vinculada a um integrante. Não é permitido repetir o cadastro.',
+      onboarding: inspection.existingOnboarding,
+    };
+  }
+
+  if (!inspection.eligible || inspection.stage !== 'aprovada') {
+    return {
+      ok: false,
+      status: 409,
+      code: 'APPLICATION_NOT_APPROVED',
+      error: inspection.reason || 'A candidatura precisa estar na etapa Aprovada antes do cadastro como integrante.',
+    };
+  }
+
+  const suggested = inspection.suggested!;
+  const chosenRole = (input.role || suggested.role || 'player') as UserRole;
+  if (!VALID_ROLES.has(chosenRole) || chosenRole === 'primary_admin' || chosenRole === 'candidate') {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Cargo inválido para cadastro a partir de candidatura (use player, coach, manager ou delegated_admin).',
+    };
+  }
+  if (chosenRole === 'delegated_admin' && !actor.capabilities.isPrimaryAdmin) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'Apenas o Administrador Principal pode conceder cargo de Administrador Delegado.',
+    };
+  }
+
+  const chosenTeamId = String(input.teamId ?? suggested.teamId ?? '').trim();
+  const chosenRoleInTeam = (input.roleInTeam ?? suggested.roleInTeam ?? 'starter') as TeamMemberRole | 'none';
+  if (chosenRoleInTeam !== 'none' && !VALID_TEAM_ROLES.has(chosenRoleInTeam)) {
+    return { ok: false, status: 400, error: 'Função no elenco inválida.' };
+  }
+
+  let resolvedTeamName = suggested.teamName;
+  if (chosenTeamId) {
+    if (!isValidId(chosenTeamId)) {
+      return { ok: false, status: 400, error: 'ID da equipe inválido.' };
+    }
+    const teamSnap = await db.doc(`teams/${chosenTeamId}`).get();
+    if (!teamSnap.exists || teamSnap.data()?.active === false) {
+      return { ok: false, status: 404, error: 'Equipe selecionada não encontrada ou inativa.' };
+    }
+    resolvedTeamName = String(teamSnap.data()?.name || chosenTeamId);
+  }
+
+  // Reexecuta busca considerando também possíveis ajustes de e-mail/tag feitos pelo admin na revisão
+  const finalNick = String(input.displayName ?? suggested.nick).trim().slice(0, 32);
+  const finalFullName = String(input.fullName ?? finalNick).trim().slice(0, 80);
+  const finalEmail = String(input.email ?? suggested.privateEmail ?? '').trim().toLowerCase();
+  const rawTag = String(input.brawlTag ?? suggested.brawlTag ?? '').trim();
+  const tagCheck = validateBrawlTagFormat(rawTag);
+  const finalBrawlTag = tagCheck.valid ? tagCheck.normalized : '';
+
+  const matchedUsers = await findMatchingUserAccountsForApplication(db, {
+    applicantUid: undefined,
+    brawlTag: finalBrawlTag || suggested.brawlTag,
+    email: finalEmail || suggested.privateEmail,
+  });
+
+  // Merge com matches da inspeção inicial (incluindo applicantUid se aplicável)
+  const mergedMatchMap = new Map<string, ApplicationOnboardingMatchCandidateServer>();
+  for (const m of [...(inspection.matchedUsers || []), ...matchedUsers]) {
+    const prev = mergedMatchMap.get(m.uid);
+    if (prev) {
+      prev.matchReasons = Array.from(new Set([...prev.matchReasons, ...m.matchReasons]));
+    } else {
+      mergedMatchMap.set(m.uid, { ...m, matchReasons: [...m.matchReasons] });
+    }
+  }
+  const allMatches = Array.from(mergedMatchMap.values());
+
+  // -------------------------------------------------------------------------
+  // MODO 1: VINCULAR CONTA EXISTENTE (preserva dados e vínculos anteriores)
+  // -------------------------------------------------------------------------
+  if (input.action === 'link_existing') {
+    const targetUid = String(input.targetUid || '').trim();
+    if (!isValidId(targetUid)) {
+      return {
+        ok: false,
+        status: 400,
+        error: 'Selecione explicitamente a conta existente que deve ser vinculada.',
+      };
+    }
+
+    const userRef = db.doc(`users/${targetUid}`);
+    const pubRef = db.doc(`publicProfiles/${targetUid}`);
+    const [userSnap, pubSnap] = await Promise.all([userRef.get(), pubRef.get()]);
+
+    if (!userSnap.exists) {
+      return { ok: false, status: 404, error: 'Conta existente selecionada não encontrada.' };
+    }
+
+    const existingUser = userSnap.data() as ServerUserPrivate;
+    const currentRoles = Array.isArray(existingUser.roles) ? existingUser.roles : [];
+    const nextRoles = Array.from(
+      new Set<UserRole>([
+        ...currentRoles.filter((r) => r !== 'candidate'),
+        chosenRole,
+      ])
+    );
+
+    const now = FieldValue.serverTimestamp();
+    const userUpdate: Record<string, unknown> = {
+      roles: nextRoles,
+      status: 'active',
+      updatedAt: now,
+    };
+    if (finalBrawlTag && !existingUser.brawlTag) {
+      userUpdate.brawlTag = finalBrawlTag;
+      userUpdate.brawlTagStatus = 'approved';
+    } else if (finalBrawlTag && existingUser.brawlTag === finalBrawlTag && existingUser.brawlTagStatus !== 'approved') {
+      userUpdate.brawlTagStatus = 'approved';
+    }
+
+    await userRef.update(userUpdate);
+
+    const effectiveTag = String(existingUser.brawlTag || finalBrawlTag || '');
+    const effectiveNick = String(existingUser.displayName || finalNick || targetUid).slice(0, 32);
+
+    if (pubSnap.exists) {
+      await pubRef.update({
+        isActiveMember: true,
+        showInEntrySelector: true,
+        publicRole: ROLE_LABELS[chosenRole] || pubSnap.data()?.publicRole || 'Jogador',
+        ...(effectiveTag ? { brawlTag: effectiveTag, brawlTagApproved: true } : {}),
+        updatedAt: now,
+      });
+    } else {
+      await pubRef.set({
+        uid: targetUid,
+        nickname: effectiveNick,
+        publicRole: ROLE_LABELS[chosenRole] || 'Jogador',
+        bio: '',
+        layout: 'classic',
+        teamIds: Array.isArray(existingUser.teamIds) ? existingUser.teamIds : [],
+        ...(effectiveTag ? { brawlTag: effectiveTag, brawlTagApproved: true } : {}),
+        socialLinks: {},
+        isActiveMember: true,
+        showInEntrySelector: true,
+        moderationStatus: 'approved',
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    // Vincula à equipe escolhida preservando todos os vínculos já existentes
+    if (chosenTeamId && chosenRoleInTeam !== 'none') {
+      const rosterRes = await upsertTeamMembership(db, actor, {
+        teamId: chosenTeamId,
+        targetUid,
+        nickname: effectiveNick,
+        roleInTeam: chosenRoleInTeam,
+      });
+      if (!rosterRes.ok) {
+        return { ok: false, status: rosterRes.status, error: rosterRes.error };
+      }
+    }
+
+    const onboardingPayload = {
+      applicationId,
+      uid: targetUid,
+      code: String(existingUser.code || ''),
+      displayName: effectiveNick,
+      ...(effectiveTag ? { brawlTag: effectiveTag } : {}),
+      role: chosenRole,
+      ...(chosenTeamId && chosenRoleInTeam !== 'none'
+        ? { teamId: chosenTeamId, teamName: resolvedTeamName, roleInTeam: chosenRoleInTeam }
+        : { roleInTeam: 'none' as const }),
+      mode: 'linked' as const,
+      onboardedBy: actor.uid,
+      onboardedByLabel: actor.displayName || actor.uid,
+      onboardedAt: now,
+    };
+
+    const onboardingRef = db.doc(`applicationOnboardings/${applicationId}`);
+    // Garantia transacional final contra concorrência dupla
+    let raceConflict = false;
+    await db.runTransaction(async (tx) => {
+      const current = await tx.get(onboardingRef);
+      if (current.exists) {
+        raceConflict = true;
+        return;
+      }
+      tx.set(onboardingRef, onboardingPayload);
+    });
+
+    if (raceConflict) {
+      return {
+        ok: false,
+        status: 409,
+        code: 'ALREADY_ONBOARDED',
+        error: 'Esta candidatura já foi vinculada em outra operação simultânea.',
+      };
+    }
+
+    await db.collection('auditLogs').add({
+      actorUid: actor.uid,
+      actorLabel: actor.displayName || actor.uid,
+      action: 'ONBOARD_APPLICATION_LINK_EXISTING',
+      entityType: 'applications',
+      entityId: applicationId,
+      summary: `Candidatura ${applicationId} vinculada à conta existente ${effectiveNick} (${targetUid})${
+        chosenTeamId && chosenRoleInTeam !== 'none'
+          ? ` na equipe ${resolvedTeamName} (${chosenRoleInTeam})`
+          : ''
+      }.`,
+      createdAt: now,
+    });
+
+    return {
+      ok: true,
+      status: 200,
+      mode: 'linked',
+      onboarding: {
+        ...onboardingPayload,
+        onboardedAt: new Date().toISOString(),
+      },
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // MODO 2: CRIAR NOVA CONTA DE INTEGRANTE (reutilizando createApprovedMember)
+  // -------------------------------------------------------------------------
+  if (input.action !== 'create_new') {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Ação inválida: informe "create_new" ou "link_existing".',
+    };
+  }
+
+  if (allMatches.length > 1) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'AMBIGUOUS_ACCOUNT_MATCH',
+      error:
+        'Foram encontradas múltiplas contas compatíveis com os dados desta candidatura. Revise os registros e selecione explicitamente qual conta vincular.',
+      matchedUsers: allMatches,
+    };
+  }
+
+  if (allMatches.length === 1 && !input.confirmCreateDespiteMatch) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'EXISTING_ACCOUNT_MATCH',
+      error:
+        'Já existe uma conta compatível com esta candidatura. Vincule à conta existente para evitar duplicidade.',
+      matchedUsers: allMatches,
+    };
+  }
+
+  // Rejeita criação se houver colisão direta de e-mail ou Brawl Tag com uma conta ativa existente
+  const hasHardCollision = allMatches.some(
+    (m) => m.matchReasons.includes('email') || m.matchReasons.includes('brawlTag')
+  );
+  if (hasHardCollision) {
+    return {
+      ok: false,
+      status: 409,
+      code: 'EXISTING_ACCOUNT_COLLISION',
+      error:
+        'E-mail ou Brawl Tag já pertencem a uma conta existente na plataforma. Utilize a opção "Vincular à conta existente".',
+      matchedUsers: allMatches,
+    };
+  }
+
+  const created = await createApprovedMember(db, auth, actor, {
+    fullName: finalFullName,
+    displayName: finalNick,
+    email: finalEmail || undefined,
+    code: input.code,
+    brawlTag: finalBrawlTag || undefined,
+    role: chosenRole,
+    teamId: chosenTeamId && chosenRoleInTeam !== 'none' ? chosenTeamId : undefined,
+    roleInTeam: chosenRoleInTeam,
+  });
+
+  if (!created.ok || !created.uid || !created.code) {
+    return {
+      ok: false,
+      status: created.status,
+      error: created.error || 'Não foi possível criar a conta do integrante.',
+    };
+  }
+
+  const now = FieldValue.serverTimestamp();
+  const onboardingPayload = {
+    applicationId,
+    uid: created.uid,
+    code: created.code,
+    displayName: finalNick,
+    ...(finalBrawlTag ? { brawlTag: finalBrawlTag } : {}),
+    role: chosenRole,
+    ...(chosenTeamId && chosenRoleInTeam !== 'none'
+      ? { teamId: chosenTeamId, teamName: resolvedTeamName, roleInTeam: chosenRoleInTeam }
+      : { roleInTeam: 'none' as const }),
+    mode: 'created' as const,
+    onboardedBy: actor.uid,
+    onboardedByLabel: actor.displayName || actor.uid,
+    onboardedAt: now,
+  };
+
+  await db.doc(`applicationOnboardings/${applicationId}`).set(onboardingPayload);
+  await db.collection('auditLogs').add({
+    actorUid: actor.uid,
+    actorLabel: actor.displayName || actor.uid,
+    action: 'ONBOARD_APPLICATION_CREATE_MEMBER',
+    entityType: 'applications',
+    entityId: applicationId,
+    summary: `Candidatura aprovada ${applicationId} convertida em integrante ${finalNick} (${created.code})${
+      chosenTeamId && chosenRoleInTeam !== 'none'
+        ? ` e vinculada à equipe ${resolvedTeamName} (${chosenRoleInTeam})`
+        : ''
+    }.`,
+    createdAt: now,
+  });
+
+  return {
+    ok: true,
+    status: 201,
+    mode: 'created',
+    onboarding: {
+      ...onboardingPayload,
+      onboardedAt: new Date().toISOString(),
+    },
+    credentials: {
+      uid: created.uid,
+      code: created.code,
+      loginEmail: created.loginEmail!,
+      temporaryPassword: created.temporaryPassword!,
+    },
+  };
+}
+

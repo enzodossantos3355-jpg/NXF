@@ -3,6 +3,9 @@ import type { BrawlSyncLog, MatchTrackerCandidate } from '../types/nxf';
 
 export {
   classifyMatchResultState,
+  resolveMatchNextAction,
+  isDuplicateTrainingCandidate,
+  type MatchNextActionDescriptor,
   type MatchResultStateDescriptor,
   type MatchResultVisualState,
 } from './competitiveHelpers';
