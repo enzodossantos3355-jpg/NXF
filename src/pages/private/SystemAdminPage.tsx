@@ -10,6 +10,7 @@ import {
   LifeBuoy,
   Lock,
   RefreshCw,
+  Search,
   Server,
   ShieldAlert,
   ShieldCheck,
@@ -41,7 +42,12 @@ import {
   LoadingSkeleton,
   PendingConfigNotice,
 } from '../../components/common/StateViews';
-import { BrawlPipelinePanel } from '../../components/common/AdminUi';
+import {
+  AdminFeedbackBanner,
+  AdminPageHeader,
+  AdminTabs,
+  BrawlPipelinePanel,
+} from '../../components/common/AdminUi';
 import { isAdminOnlyProfile } from '../../lib/memberEligibility';
 import type {
   AdminGrant,
@@ -93,6 +99,12 @@ export function SystemAdminPage() {
   const [auditState, setAuditState] = useState<'loading' | 'ready' | 'error'>('loading');
 
   const [tickets, setTickets] = useState<SupportTicket[]>([]);
+  const [ticketsError, setTicketsError] = useState('');
+  const [resolutionDrafts, setResolutionDrafts] = useState<Record<string, string>>({});
+  const [updatingTicketId, setUpdatingTicketId] = useState<string | null>(null);
+
+  const [userSearch, setUserSearch] = useState('');
+  const [userRoleFilter, setUserRoleFilter] = useState<'all' | UserRole>('all');
 
   const [connStatus, setConnStatus] = useState<'checking' | 'ok' | 'error'>('checking');
   const [brawlStatus, setBrawlStatus] = useState<BrawlStatusSnapshot | null>(null);
@@ -115,6 +127,15 @@ export function SystemAdminPage() {
   const [newRotatedPassword, setNewRotatedPassword] = useState('');
   const [feedback, setFeedback] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+
+  useEffect(() => {
+    if (!criticalAction) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCriticalAction(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [criticalAction]);
 
   const loadBrawlStatus = useCallback(async () => {
     setBrawlStatusState('loading');
@@ -210,16 +231,35 @@ export function SystemAdminPage() {
     unsubs.push(
       onSnapshot(
         ticketQuery,
-        (s) =>
+        (s) => {
           setTickets(
             s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<SupportTicket, 'id'>) }))
-          ),
-        () => {}
+          );
+          setTicketsError('');
+        },
+        (err) => {
+          setTicketsError(err.message || 'Falha ao carregar tickets técnicos.');
+        }
       )
     );
 
     return () => unsubs.forEach((u) => u());
   }, [firebaseUser, capabilities, canManageUsersTab, canViewAuditTab]);
+
+  const filteredUsers = useMemo(() => {
+    const q = userSearch.trim().toLowerCase();
+    return users.filter((u) => {
+      if (userRoleFilter !== 'all' && !u.roles.includes(userRoleFilter)) return false;
+      if (!q) return true;
+      return (
+        (u.displayName || '').toLowerCase().includes(q) ||
+        (u.fullName || '').toLowerCase().includes(q) ||
+        (u.code || '').toLowerCase().includes(q) ||
+        (u.brawlTag || '').toLowerCase().includes(q) ||
+        u.uid.toLowerCase().includes(q)
+      );
+    });
+  }, [users, userRoleFilter, userSearch]);
 
   const activePrimaryCount = useMemo(
     () => admins.filter((a) => a.role === 'primary_admin' && a.active).length,
@@ -388,6 +428,36 @@ export function SystemAdminPage() {
     }
   };
 
+  const handleUpdateTicketStatus = async (
+    ticket: SupportTicket,
+    nextStatus: SupportTicket['status']
+  ) => {
+    setErrorMsg('');
+    setFeedback('');
+    setUpdatingTicketId(ticket.id);
+    try {
+      const note = (resolutionDrafts[ticket.id] ?? ticket.adminResolution ?? '').trim();
+      const payload: Record<string, unknown> = {
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      };
+      if (note) {
+        payload.adminResolution = note.slice(0, 1500);
+      }
+      await updateDoc(doc(db, 'supportTickets', ticket.id), payload);
+      setFeedback(
+        nextStatus === 'resolvido'
+          ? `Ticket "${ticket.subject}" marcado como resolvido.`
+          : `Ticket "${ticket.subject}" atualizado para Em andamento.`
+      );
+    } catch (err) {
+      console.error('Erro ao atualizar ticket:', err);
+      setErrorMsg('Não foi possível atualizar o status do ticket.');
+    } finally {
+      setUpdatingTicketId(null);
+    }
+  };
+
   const handleCreateTicket = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!firebaseUser) return;
@@ -445,54 +515,32 @@ export function SystemAdminPage() {
 
   return (
     <div className="space-y-6">
-      <div className="border-b border-white/8 pb-4 space-y-4">
-        <div className="space-y-1">
-          <h1 className="font-display text-3xl sm:text-4xl font-bold text-white leading-tight">
-            NXF System e Suporte
-          </h1>
-          <p className="text-sm text-[#A1A1AA]">
-            Governança de contas e cargos, diagnóstico de integrações, auditoria imutável e tickets técnicos.
-          </p>
-        </div>
+      <AdminPageHeader
+        groupLabel="Administração"
+        title="NXF System e Suporte"
+        description="Governança de contas e cargos, diagnóstico de integrações, auditoria imutável e tickets técnicos."
+      />
 
-        {/* Navegação em 4 áreas claras */}
-        <div
-          role="tablist"
-          aria-label="Áreas do NXF System"
-          className="flex flex-wrap gap-2"
-        >
-          {availableTabs.map((tab) => {
-            const isActive = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                onClick={() => selectTab(tab.id)}
-                className={`px-4 min-h-[42px] rounded-md border text-xs font-semibold transition-colors whitespace-nowrap ${
-                  isActive
-                    ? 'bg-[#DC172B] border-[#DC172B] text-white'
-                    : 'bg-[#15151A] border-white/10 text-[#A1A1AA] hover:text-white hover:bg-[#202027]'
-                }`}
-              >
-                {tab.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
+      <AdminTabs
+        ariaLabel="Áreas do NXF System"
+        activeTab={activeTab}
+        onChange={selectTab}
+        tabs={availableTabs.map((tab) => ({
+          id: tab.id,
+          label: tab.label,
+          count:
+            tab.id === 'users'
+              ? usersState === 'ready'
+                ? users.length
+                : null
+              : tab.id === 'support'
+                ? tickets.filter((t) => t.status !== 'resolvido').length
+                : null,
+        }))}
+      />
 
-      {feedback && (
-        <div className="p-3.5 bg-[#15151A] border border-white/15 rounded-md text-xs text-white">
-          {feedback}
-        </div>
-      )}
-      {errorMsg && (
-        <div className="p-3.5 bg-[#DC172B]/15 border border-[#DC172B]/50 rounded-md text-xs text-white">
-          {errorMsg}
-        </div>
-      )}
+      <AdminFeedbackBanner tone="success" message={feedback} onDismiss={() => setFeedback('')} />
+      <AdminFeedbackBanner tone="error" message={errorMsg} onDismiss={() => setErrorMsg('')} />
 
       {/* ABA 1: Usuários e Cargos */}
       {activeTab === 'users' && canManageUsersTab && (
@@ -501,20 +549,48 @@ export function SystemAdminPage() {
             <div>
               <h2 className="font-display text-2xl font-bold text-white flex items-center gap-2">
                 <Users className="w-5 h-5 text-[#EF3340]" />
-                Usuários, Cargos e Tags ({users.length})
+                Usuários, Cargos e Tags ({filteredUsers.length} de {users.length})
               </h2>
-              <p className="text-xs text-[#A1A1AA]">
+              <p className="text-xs text-[#B4B4C0]">
                 Alterações de cargos e credenciais são aplicadas pelo backend Render com trilha de auditoria.
               </p>
             </div>
             {capabilities.isPrimaryAdmin && (
-              <div className="text-xs font-mono-tabular text-[#D4D4D8] bg-[#15151A] border border-white/8 rounded-md px-3 py-2">
+              <div className="text-xs font-mono-tabular text-[#D4D4D8] bg-[#15151A] border border-white/10 rounded-md px-3 py-2">
                 Admins Principais ativos:{' '}
                 <strong className="text-white">
                   {adminsState === 'ready' ? activePrimaryCount : '—'}
                 </strong>
               </div>
             )}
+          </div>
+
+          <div className="bg-[#15151A] border border-white/10 rounded-lg p-3.5 flex flex-col sm:flex-row gap-2.5">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-[#9292A0] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <input
+                type="search"
+                value={userSearch}
+                onChange={(e) => setUserSearch(e.target.value)}
+                placeholder="Buscar por nick, nome, código, Brawl Tag ou UID..."
+                aria-label="Buscar usuário"
+                className="w-full min-h-[40px] bg-[#0D0D10] border border-white/15 rounded-md pl-9 pr-3 text-xs text-white placeholder:text-[#9292A0] focus:border-[#DC172B] focus:outline-none"
+              />
+            </div>
+            <select
+              aria-label="Filtrar por cargo"
+              value={userRoleFilter}
+              onChange={(e) => setUserRoleFilter(e.target.value as 'all' | UserRole)}
+              className="min-h-[40px] bg-[#0D0D10] border border-white/15 rounded-md px-3 text-xs text-white focus:border-[#DC172B] focus:outline-none"
+            >
+              <option value="all">Todos os cargos</option>
+              <option value="primary_admin">Administrador Principal</option>
+              <option value="delegated_admin">Admin Delegado</option>
+              <option value="manager">Gerente</option>
+              <option value="coach">Técnico</option>
+              <option value="player">Jogador</option>
+              <option value="candidate">Candidato</option>
+            </select>
           </div>
 
           {capabilities.isPrimaryAdmin && adminsState === 'ready' && activePrimaryCount <= 1 && (
@@ -535,10 +611,10 @@ export function SystemAdminPage() {
               description={usersError}
             />
           ) : (
-            <div className="bg-[#15151A] border border-white/8 rounded-lg overflow-x-auto">
+            <div className="bg-[#15151A] border border-white/10 rounded-lg overflow-x-auto">
               <table className="w-full text-xs">
                 <thead>
-                  <tr className="text-[#71717A] border-b border-white/8">
+                  <tr className="text-[#9292A0] border-b border-white/10">
                     <th className="p-3 text-left">Usuário</th>
                     <th className="p-3 text-left">Cargos</th>
                     <th className="p-3 text-left">Brawl Tag</th>
@@ -546,7 +622,14 @@ export function SystemAdminPage() {
                   </tr>
                 </thead>
                 <tbody>
-                  {users.map((u) => {
+                  {filteredUsers.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} className="p-6 text-center text-xs text-[#9292A0]">
+                        Nenhum usuário encontrado com os filtros aplicados.
+                      </td>
+                    </tr>
+                  ) : null}
+                  {filteredUsers.map((u) => {
                     const isPrim = u.roles.includes('primary_admin');
                     const disableRevoke = !canRevokePrimaryAdmin;
                     return (
@@ -554,18 +637,18 @@ export function SystemAdminPage() {
                         <td className="p-3">
                           <p className="font-semibold text-white">
                             {u.displayName}{' '}
-                            <span className="font-normal text-[#A1A1AA]">({u.fullName})</span>
+                            <span className="font-normal text-[#B4B4C0]">({u.fullName})</span>
                           </p>
-                          <p className="text-[11px] font-mono-tabular text-[#71717A]">
+                          <p className="text-[11px] font-mono-tabular text-[#9292A0]">
                             {u.code} · {u.uid}
                           </p>
                         </td>
-                        <td className="p-3 text-[#A1A1AA]">
+                        <td className="p-3 text-[#B4B4C0]">
                           {u.roles.map((r) => ROLE_LABELS[r] || r).join(' · ')}
                         </td>
                         <td className="p-3 font-mono-tabular">
                           {isAdminOnlyProfile(u) ? (
-                            <span className="font-sans text-[11px] text-[#71717A]">
+                            <span className="font-sans text-[11px] text-[#9292A0]">
                               Opcional (perfil administrativo)
                             </span>
                           ) : (
@@ -990,42 +1073,99 @@ export function SystemAdminPage() {
             </button>
           </form>
 
-          <div className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-3">
+          <div className="bg-[#15151A] border border-white/10 rounded-lg p-5 space-y-3">
             <h2 className="text-base font-bold text-white">
               Tickets Registrados ({tickets.length})
             </h2>
-            {tickets.length === 0 ? (
-              <p className="text-xs text-[#71717A]">Nenhum ticket técnico registrado.</p>
+            {ticketsError ? (
+              <ErrorState title="Falha ao carregar tickets" description={ticketsError} />
+            ) : tickets.length === 0 ? (
+              <p className="text-xs text-[#9292A0]">Nenhum ticket técnico registrado.</p>
             ) : (
-              <div className="space-y-2.5 max-h-96 overflow-y-auto">
-                {tickets.map((t) => (
-                  <div
-                    key={t.id}
-                    className="bg-[#0D0D10] border border-white/8 rounded-md p-3.5 space-y-1.5"
-                  >
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className="font-semibold text-white">{t.subject}</span>
-                      <span className="text-[#EF3340] font-mono-tabular shrink-0">{t.status}</span>
-                    </div>
-                    <p className="text-xs text-[#A1A1AA] leading-relaxed">{t.description}</p>
-                    {(capabilities.isPrimaryAdmin ||
-                      capabilities.permissions.includes('system.manage')) &&
-                      t.status !== 'resolvido' && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void updateDoc(doc(db, 'supportTickets', t.id), {
-                              status: 'resolvido',
-                              updatedAt: serverTimestamp(),
-                            })
-                          }
-                          className="text-[11px] font-semibold text-[#EF3340] hover:underline pt-1"
-                        >
-                          Marcar como resolvido
-                        </button>
+              <div className="space-y-3 max-h-[460px] overflow-y-auto pr-1">
+                {tickets.map((t) => {
+                  const canResolve =
+                    capabilities.isPrimaryAdmin ||
+                    (t.status !== 'resolvido' &&
+                      capabilities.permissions.includes('system.manage'));
+                  const statusLabel =
+                    t.status === 'resolvido'
+                      ? 'Resolvido'
+                      : t.status === 'em_andamento'
+                        ? 'Em andamento'
+                        : 'Aberto';
+                  const statusColor =
+                    t.status === 'resolvido'
+                      ? 'text-emerald-400'
+                      : t.status === 'em_andamento'
+                        ? 'text-amber-300'
+                        : 'text-[#EF3340]';
+                  const isBusy = updatingTicketId === t.id;
+                  return (
+                    <div
+                      key={t.id}
+                      className="bg-[#0D0D10] border border-white/10 rounded-md p-3.5 space-y-2"
+                    >
+                      <div className="flex items-start justify-between gap-2 text-xs">
+                        <div className="min-w-0">
+                          <span className="font-semibold text-white">{t.subject}</span>
+                          <p className="text-[11px] text-[#9292A0] mt-0.5">
+                            {t.requesterName || 'Integrante'} · {formatFirestoreDate(t.createdAt)}
+                          </p>
+                        </div>
+                        <span className={`${statusColor} font-semibold shrink-0`}>
+                          {statusLabel}
+                        </span>
+                      </div>
+                      <p className="text-xs text-[#B4B4C0] leading-relaxed">{t.description}</p>
+                      {t.adminResolution && (
+                        <div className="bg-[#15151A] border border-white/8 rounded px-3 py-2 text-xs text-[#D4D4D8]">
+                          <span className="text-[11px] font-semibold text-emerald-400 block mb-0.5">
+                            Resolução registrada
+                          </span>
+                          {t.adminResolution}
+                        </div>
                       )}
-                  </div>
-                ))}
+                      {canResolve && t.status !== 'resolvido' && (
+                        <div className="pt-2 border-t border-white/8 space-y-2">
+                          <input
+                            type="text"
+                            maxLength={1500}
+                            value={resolutionDrafts[t.id] ?? t.adminResolution ?? ''}
+                            onChange={(e) =>
+                              setResolutionDrafts((prev) => ({
+                                ...prev,
+                                [t.id]: e.target.value,
+                              }))
+                            }
+                            placeholder="Nota de atendimento / resolução (opcional)"
+                            className="w-full min-h-[36px] bg-[#15151A] border border-white/12 rounded px-2.5 text-xs text-white placeholder:text-[#9292A0]"
+                          />
+                          <div className="flex flex-wrap items-center gap-2">
+                            {t.status === 'aberto' && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => void handleUpdateTicketStatus(t, 'em_andamento')}
+                                className="px-3 min-h-[34px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 disabled:opacity-50 rounded text-[11px] font-semibold text-white"
+                              >
+                                Em andamento
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleUpdateTicketStatus(t, 'resolvido')}
+                              className="px-3 min-h-[34px] bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 rounded text-[11px] font-semibold text-white"
+                            >
+                              {isBusy ? 'Salvando...' : 'Marcar como resolvido'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

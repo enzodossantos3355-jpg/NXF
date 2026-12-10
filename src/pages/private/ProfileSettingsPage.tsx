@@ -10,11 +10,22 @@ import {
 } from '../../lib/profileMedia';
 import { useAuth } from '../../context/AuthContext';
 import { SafeImage } from '../../components/common/BrandMark';
-import { AdminPageHeader } from '../../components/common/AdminUi';
+import { AdminFeedbackBanner, AdminPageHeader } from '../../components/common/AdminUi';
 import { isAdminOnlyProfile } from '../../lib/memberEligibility';
 import { BLUEPRINT_LIMITS, type ProfileLayout } from '../../types/nxf';
 
 const MAX_PROFILE_IMAGE_BYTES = 5 * 1024 * 1024;
+
+function normalizeSocialLink(network: string, raw: string): string {
+  const trimmed = raw.trim().slice(0, 200);
+  if (!trimmed) return '';
+  if (network === 'discord') return trimmed;
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^[a-z0-9.-]+\.[a-z]{2,}(\/|$)/i.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return trimmed;
+}
 
 export function ProfileSettingsPage() {
   const { firebaseUser, userDoc, publicProfile, capabilities, changePassword } = useAuth();
@@ -152,6 +163,14 @@ export function ProfileSettingsPage() {
     const cleanName = displayName.trim().slice(0, BLUEPRINT_LIMITS.DISPLAY_NAME_MAX);
     const managedAvatar = resolveProfileAvatarUrl(avatarUrl) || '';
 
+    const normalizedSocials = {
+      twitter: normalizeSocialLink('twitter', socialLinks.twitter),
+      instagram: normalizeSocialLink('instagram', socialLinks.instagram),
+      youtube: normalizeSocialLink('youtube', socialLinks.youtube),
+      twitch: normalizeSocialLink('twitch', socialLinks.twitch),
+      discord: normalizeSocialLink('discord', socialLinks.discord),
+    };
+
     try {
       await updateDoc(doc(db, 'users', firebaseUser.uid), {
         fullName: cleanFullName,
@@ -175,11 +194,12 @@ export function ProfileSettingsPage() {
           showInEntrySelector,
           brawlTag: cleanTag,
           ...(tagChanged ? { brawlTagApproved: false } : {}),
-          socialLinks,
+          socialLinks: normalizedSocials,
           updatedAt: serverTimestamp(),
         });
       }
 
+      setSocialLinks(normalizedSocials);
       setStatusMsg('Configurações salvas com sucesso.');
     } catch (err) {
       console.error('Erro ao salvar perfil:', err);
@@ -227,42 +247,42 @@ export function ProfileSettingsPage() {
           publicProfile ? (
             <Link
               to={`/membro/${firebaseUser?.uid}`}
-              className="inline-flex items-center gap-1.5 px-3.5 min-h-[44px] sm:min-h-[40px] bg-[#15151A] border border-white/10 rounded-md text-xs font-semibold text-white hover:bg-[#202027] shrink-0"
+              className="inline-flex items-center gap-1.5 px-3.5 min-h-[44px] sm:min-h-[40px] bg-[#15151A] border border-white/12 rounded-md text-xs font-semibold text-white hover:bg-[#202027] shrink-0 transition-colors"
             >
               Ver perfil público
-              <ExternalLink className="w-3.5 h-3.5" />
+              <ExternalLink className="w-3.5 h-3.5 text-[#EF3340]" />
             </Link>
           ) : null
         }
       />
 
-      {statusMsg && (
-        <div className="p-3.5 bg-[#15151A] border border-white/15 rounded-md text-xs text-white">
-          {statusMsg}
-        </div>
-      )}
-      {errorMsg && (
-        <div className="p-3.5 bg-[#DC172B]/15 border border-[#DC172B]/50 rounded-md text-xs text-white">
-          {errorMsg}
-        </div>
-      )}
+      <AdminFeedbackBanner
+        tone="success"
+        message={statusMsg}
+        onDismiss={() => setStatusMsg('')}
+      />
+      <AdminFeedbackBanner
+        tone="error"
+        message={errorMsg}
+        onDismiss={() => setErrorMsg('')}
+      />
 
       <form
         onSubmit={handleSave}
-        className="space-y-6 bg-[#15151A] border border-white/8 rounded-lg p-5 sm:p-6"
+        className="space-y-6 bg-[#15151A] border border-white/10 rounded-lg p-5 sm:p-6"
       >
         {publicProfile && (
-          <div className="bg-[#0D0D10] border border-white/8 rounded-md p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="bg-[#0D0D10] border border-white/10 rounded-md p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
             <div className="flex items-center gap-4 min-w-0">
               <SafeImage
                 src={activeManagedAvatar || undefined}
                 alt={displayName || 'Avatar'}
-                className="w-20 h-20 rounded-xl object-cover border border-white/12 bg-[#15151A] shrink-0"
+                className="w-20 h-20 rounded-xl object-cover border border-white/14 bg-[#15151A] shrink-0"
                 fallbackLabel={displayName || 'NXF'}
               />
               <div className="space-y-1 min-w-0">
                 <p className="text-sm font-semibold text-white">Foto de perfil</p>
-                <p className="text-xs text-[#A1A1AA]">
+                <p className="text-xs text-[#B4B4C0]">
                   Envie uma imagem diretamente do seu dispositivo (JPG, PNG ou WebP · até 5 MB).
                 </p>
                 {hadLegacyExternalAvatar && (
@@ -274,8 +294,8 @@ export function ProfileSettingsPage() {
             </div>
 
             <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <label className="inline-flex items-center gap-1.5 px-3.5 min-h-[44px] sm:min-h-[40px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 rounded-md text-xs font-semibold text-white cursor-pointer">
-                <Upload className="w-3.5 h-3.5" />
+              <label className="inline-flex items-center gap-1.5 px-3.5 min-h-[44px] sm:min-h-[40px] bg-[#202027] hover:bg-[#2B2B35] border border-white/12 rounded-md text-xs font-semibold text-white cursor-pointer transition-colors">
+                <Upload className="w-3.5 h-3.5 text-[#EF3340]" />
                 {uploadingAvatar
                   ? 'Otimizando...'
                   : activeManagedAvatar
@@ -296,7 +316,7 @@ export function ProfileSettingsPage() {
                 <button
                   type="button"
                   onClick={() => void handleRemoveAvatar()}
-                  className="inline-flex items-center gap-1.5 px-3 min-h-[44px] sm:min-h-[40px] bg-[#15151A] hover:bg-[#DC172B]/20 border border-white/10 rounded-md text-xs font-medium text-[#A1A1AA] hover:text-white"
+                  className="inline-flex items-center gap-1.5 px-3 min-h-[44px] sm:min-h-[40px] bg-[#15151A] hover:bg-[#DC172B]/20 border border-white/12 rounded-md text-xs font-medium text-[#B4B4C0] hover:text-white transition-colors"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
                   Remover
@@ -308,7 +328,7 @@ export function ProfileSettingsPage() {
 
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
           <div className="space-y-1.5">
-            <label className="block text-xs font-medium text-[#A1A1AA]">
+            <label className="block text-xs font-medium text-[#D4D4D8]">
               Nome completo (privado)
             </label>
             <input
@@ -318,12 +338,12 @@ export function ProfileSettingsPage() {
               maxLength={BLUEPRINT_LIMITS.FULL_NAME_MAX}
               value={fullName}
               onChange={(e) => setFullName(e.target.value)}
-              className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm text-white focus:border-[#DC172B] focus:outline-none"
+              className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 py-2 text-sm text-white focus:border-[#DC172B] focus:outline-none"
             />
           </div>
 
           <div className="space-y-1.5">
-            <label className="block text-xs font-medium text-[#A1A1AA]">
+            <label className="block text-xs font-medium text-[#D4D4D8]">
               Nick da conta
             </label>
             <input
@@ -333,25 +353,25 @@ export function ProfileSettingsPage() {
               maxLength={BLUEPRINT_LIMITS.DISPLAY_NAME_MAX}
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
-              className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm text-white focus:border-[#DC172B] focus:outline-none"
+              className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 py-2 text-sm text-white focus:border-[#DC172B] focus:outline-none"
             />
           </div>
 
           <div className="space-y-1.5">
-            <label className="block text-xs font-medium text-[#A1A1AA]">
+            <label className="block text-xs font-medium text-[#D4D4D8]">
               {adminOnlyAccount
-                ? 'Tag Brawl Stars (opcional · perfil administrativo)'
+                ? 'Tag Brawl Stars (opcional · perfil admin)'
                 : 'Code da conta / Tag Brawl Stars'}
             </label>
             <input
               type="text"
               maxLength={BLUEPRINT_LIMITS.BRAWL_TAG_MAX}
               value={brawlTag}
-              onChange={(e) => setBrawlTag(e.target.value)}
+              onChange={(e) => setBrawlTag(e.target.value.toUpperCase())}
               placeholder="#ABC123"
-              className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm font-mono-tabular text-white focus:border-[#DC172B] focus:outline-none"
+              className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 py-2 text-sm font-mono-tabular uppercase text-white placeholder:text-[#9292A0] focus:border-[#DC172B] focus:outline-none"
             />
-            <p className="text-[11px] text-[#71717A] font-mono-tabular">
+            <p className="text-xs text-[#9292A0] font-mono-tabular">
               {adminOnlyAccount
                 ? `Code: ${userDoc?.code || '—'} · Fora da sincronização de jogadores`
                 : `Code: ${userDoc?.code || '—'} · Status Tag: ${userDoc?.brawlTagStatus || 'none'}`}
@@ -362,7 +382,7 @@ export function ProfileSettingsPage() {
         {publicProfile ? (
           <>
             <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-[#A1A1AA]">
+              <label className="block text-xs font-medium text-[#D4D4D8]">
                 Biografia pública ({bio.length}/{BLUEPRINT_LIMITS.BIO_MAX})
               </label>
               <textarea
@@ -370,12 +390,13 @@ export function ProfileSettingsPage() {
                 maxLength={BLUEPRINT_LIMITS.BIO_MAX}
                 value={bio}
                 onChange={(e) => setBio(e.target.value)}
-                className="w-full bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm text-white focus:border-[#DC172B] focus:outline-none"
+                placeholder="Fale sobre sua função em jogo, história competitiva e objetivos na NXF..."
+                className="w-full bg-[#0D0D10] border border-white/14 rounded-md px-3 py-2 text-sm text-white placeholder:text-[#9292A0] focus:border-[#DC172B] focus:outline-none"
               />
             </div>
 
             <div className="space-y-2">
-              <label className="block text-xs font-medium text-[#A1A1AA]">
+              <label className="block text-xs font-medium text-[#D4D4D8]">
                 Estilo de exibição do perfil público
               </label>
               <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
@@ -393,7 +414,7 @@ export function ProfileSettingsPage() {
                     className={`min-h-[42px] py-2 px-3 rounded-md border text-xs font-semibold transition-colors ${
                       layout === item.id
                         ? 'bg-[#DC172B] border-[#DC172B] text-white'
-                        : 'bg-[#0D0D10] border-white/10 text-[#A1A1AA] hover:text-white'
+                        : 'bg-[#0D0D10] border-white/12 text-[#B4B4C0] hover:text-white'
                     }`}
                   >
                     {item.label}
@@ -402,26 +423,37 @@ export function ProfileSettingsPage() {
               </div>
             </div>
 
-            <div className="space-y-3 pt-3 border-t border-white/8">
-              <p className="text-xs font-semibold text-white">Redes sociais</p>
+            <div className="space-y-3 pt-3 border-t border-white/10">
+              <div>
+                <p className="text-xs font-semibold text-white">Redes sociais</p>
+                <p className="text-xs text-[#9292A0]">
+                  Informe links completos (https://...) para exibir botões clicáveis no seu perfil público.
+                </p>
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                {(['instagram', 'twitter', 'youtube', 'twitch', 'discord'] as const).map((net) => (
-                  <div key={net} className="space-y-1">
-                    <label className="block text-[11px] font-medium text-[#A1A1AA] capitalize">
-                      {net}
-                    </label>
-                    <input
-                      type="text"
-                      maxLength={200}
-                      value={socialLinks[net]}
-                      onChange={(e) =>
-                        setSocialLinks((prev) => ({ ...prev, [net]: e.target.value }))
-                      }
-                      placeholder={`Link ou usuário ${net}`}
-                      className="w-full min-h-[40px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-1.5 text-xs text-white focus:border-[#DC172B] focus:outline-none"
-                    />
-                  </div>
-                ))}
+                {(['instagram', 'twitter', 'youtube', 'twitch', 'discord'] as const).map(
+                  (net) => (
+                    <div key={net} className="space-y-1">
+                      <label className="block text-xs font-medium text-[#B4B4C0] capitalize">
+                        {net}
+                      </label>
+                      <input
+                        type="text"
+                        maxLength={200}
+                        value={socialLinks[net]}
+                        onChange={(e) =>
+                          setSocialLinks((prev) => ({ ...prev, [net]: e.target.value }))
+                        }
+                        placeholder={
+                          net === 'discord'
+                            ? 'https://discord.gg/... ou usuário'
+                            : `https://${net}.com/seu-perfil`
+                        }
+                        className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 py-1.5 text-xs text-white placeholder:text-[#9292A0] focus:border-[#DC172B] focus:outline-none"
+                      />
+                    </div>
+                  )
+                )}
               </div>
             </div>
 
@@ -436,7 +468,7 @@ export function ProfileSettingsPage() {
             </label>
           </>
         ) : (
-          <div className="p-4 rounded-md bg-[#0D0D10] border border-white/8 text-xs text-[#A1A1AA]">
+          <div className="p-4 rounded-md bg-[#0D0D10] border border-white/10 text-xs text-[#B4B4C0]">
             {capabilities.isOfficialMember
               ? 'Seu perfil público oficial ainda está sendo preparado pela administração no NXF System.'
               : 'Contas básicas de candidatos não possuem vitrine pública nem aparecem no seletor de entrada até receberem vínculo oficial por convite.'}
@@ -447,7 +479,7 @@ export function ProfileSettingsPage() {
           <button
             type="submit"
             disabled={saving || uploadingAvatar}
-            className="inline-flex items-center gap-2 px-5 min-h-[44px] sm:min-h-[40px] bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 text-white text-xs font-semibold rounded-md"
+            className="inline-flex items-center gap-2 px-5 min-h-[44px] sm:min-h-[40px] bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 text-white text-xs font-semibold rounded-md transition-colors"
           >
             <Save className="w-4 h-4" />
             {saving ? 'Salvando...' : 'Salvar alterações'}
@@ -457,25 +489,25 @@ export function ProfileSettingsPage() {
 
       <form
         onSubmit={handlePasswordChange}
-        className="space-y-4 bg-[#15151A] border border-white/8 rounded-lg p-5 sm:p-6"
+        className="space-y-4 bg-[#15151A] border border-white/10 rounded-lg p-5 sm:p-6"
       >
-        <h2 className="text-base font-bold text-white flex items-center gap-2 border-b border-white/8 pb-3">
+        <h2 className="text-base font-bold text-white flex items-center gap-2 border-b border-white/10 pb-3">
           <KeyRound className="w-4 h-4 text-[#EF3340]" /> Alterar Senha de Acesso
         </h2>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div className="space-y-1.5">
-            <label className="block text-xs font-medium text-[#A1A1AA]">Senha atual</label>
+            <label className="block text-xs font-medium text-[#D4D4D8]">Senha atual</label>
             <input
               type="password"
               required
               minLength={6}
               value={currentPassword}
               onChange={(e) => setCurrentPassword(e.target.value)}
-              className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm text-white focus:border-[#DC172B] focus:outline-none"
+              className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 py-2 text-sm text-white focus:border-[#DC172B] focus:outline-none"
             />
           </div>
           <div className="space-y-1.5">
-            <label className="block text-xs font-medium text-[#A1A1AA]">
+            <label className="block text-xs font-medium text-[#D4D4D8]">
               Nova senha (mínimo 6 caracteres)
             </label>
             <input
@@ -484,7 +516,7 @@ export function ProfileSettingsPage() {
               minLength={6}
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
-              className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm text-white focus:border-[#DC172B] focus:outline-none"
+              className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 py-2 text-sm text-white focus:border-[#DC172B] focus:outline-none"
             />
           </div>
         </div>
@@ -492,7 +524,7 @@ export function ProfileSettingsPage() {
           <button
             type="submit"
             disabled={changingPass}
-            className="px-4 min-h-[44px] sm:min-h-[40px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 disabled:opacity-50 text-xs font-semibold text-white rounded-md"
+            className="px-4 min-h-[44px] sm:min-h-[40px] bg-[#202027] hover:bg-[#2B2B35] border border-white/12 disabled:opacity-50 text-xs font-semibold text-white rounded-md transition-colors"
           >
             {changingPass ? 'Atualizando...' : 'Atualizar senha'}
           </button>

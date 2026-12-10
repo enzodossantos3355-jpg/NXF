@@ -1,497 +1,392 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { Link, NavLink, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
+  ArrowLeft,
   Bell,
   CalendarClock,
-  ChevronLeft,
-  ChevronRight,
-  ExternalLink,
   LayoutDashboard,
   LogOut,
   Menu,
   Palette,
-  Search,
   Settings,
-  Trophy,
+  Swords,
   UserCheck,
   UserCircle,
   Users,
   X,
 } from 'lucide-react';
-import { BrandMark } from '../components/common/BrandMark';
-import { OfflineIndicator } from '../components/common/PWAInstallButton';
+import { collection, onSnapshot, query, where } from 'firebase/firestore';
+import { db } from '../lib/firebase';
 import { useAuth } from '../context/AuthContext';
 import { useSiteContent } from '../context/SiteContext';
+import { BrandMark } from '../components/common/BrandMark';
+import { OfflineIndicator } from '../components/common/PWAInstallButton';
 import { ROLE_LABELS } from '../lib/permissions';
 import {
   buildPanelNavigation,
   resolveActiveNavItem,
   type NavIconKey,
 } from '../lib/panelNavigation';
-import { resolveProfileAvatarUrl } from '../lib/profileMedia';
 
 const NAV_ICONS: Record<NavIconKey, React.ComponentType<{ className?: string }>> = {
   dashboard: LayoutDashboard,
-  profile: UserCircle,
-  notifications: Bell,
   organization: Users,
-  competitive: Trophy,
+  competitive: Swords,
   trainings: CalendarClock,
   recruitment: UserCheck,
+  notifications: Bell,
   studio: Palette,
   system: Settings,
+  profile: UserCircle,
 };
 
 export function PrivateLayout() {
-  const {
-    firebaseUser,
-    userDoc,
-    publicProfile,
-    capabilities,
-    signOut,
-  } = useAuth();
+  const { firebaseUser, userDoc, capabilities, signOut } = useAuth();
   const { siteContent } = useSiteContent();
   const navigate = useNavigate();
   const location = useLocation();
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [unreadCount, setUnreadCount] = useState(0);
 
-  const [collapsed, setCollapsed] = useState(false);
-  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [searchTerm, setSearchTerm] = useState('');
-
-  const visibleGroups = useMemo(
-    () => buildPanelNavigation(capabilities),
-    [capabilities]
+  const navGroups = useMemo(() => buildPanelNavigation(capabilities), [capabilities]);
+  const activeItem = useMemo(
+    () => resolveActiveNavItem(navGroups, location.pathname),
+    [location.pathname, navGroups]
   );
 
-  const activeMeta = useMemo(
-    () => resolveActiveNavItem(visibleGroups, location.pathname),
-    [visibleGroups, location.pathname]
-  );
-
-  const mobileShortcuts = useMemo(() => {
-    const flat = visibleGroups.flatMap((g) => g.items);
-    const shortLabels: Record<string, string> = {
-      '/painel': 'Início',
-      '/painel/organizacao': 'Equipes',
-      '/painel/competitivo': 'Jogos',
-      '/painel/treinos': 'Treinos',
-      '/painel/recrutamento': 'Vagas',
-      '/painel/notificacoes': 'Avisos',
-      '/painel/perfil': 'Perfil',
-      '/painel/studio': 'Studio',
-      '/painel/system': 'Sistema',
-    };
-    const priorityOrder = [
-      '/painel',
-      '/painel/organizacao',
-      '/painel/competitivo',
-      '/painel/treinos',
-      '/painel/recrutamento',
-      '/painel/notificacoes',
-      '/painel/perfil',
-      '/painel/studio',
-      '/painel/system',
-    ];
-    const picked: typeof flat = [];
-    for (const route of priorityOrder) {
-      const found = flat.find((item) => item.to === route);
-      if (found && !picked.some((p) => p.to === found.to)) {
-        picked.push(found);
-      }
-      if (picked.length === 4) break;
+  // Contador em tempo real de avisos não lidos para o usuário atual
+  useEffect(() => {
+    if (!firebaseUser) {
+      setUnreadCount(0);
+      return;
     }
-    return picked.map((item) => ({
-      ...item,
-      shortLabel: shortLabels[item.to] || item.label.split(' ')[0],
-    }));
-  }, [visibleGroups]);
-
-  const canUseSystemSearch = capabilities.canAccessSystem || capabilities.isAnyAdmin;
-
-  useEffect(() => {
-    setMobileMenuOpen(false);
-  }, [location.pathname]);
-
-  useEffect(() => {
-    if (!mobileMenuOpen) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setMobileMenuOpen(false);
+    const q = query(
+      collection(db, 'notifications'),
+      where('recipientUid', '==', firebaseUser.uid),
+      where('read', '==', false)
+    );
+    const unsub = onSnapshot(
+      q,
+      (snap) => setUnreadCount(snap.size),
+      () => {
+        // Silencioso caso haja falha transitória de rede ou índice
       }
+    );
+    return () => unsub();
+  }, [firebaseUser]);
+
+  // Fecha o menu recolhível em telas pequenas ao navegar ou pressionar Escape
+  useEffect(() => {
+    setDrawerOpen(false);
+  }, [location.pathname, location.search]);
+
+  useEffect(() => {
+    if (!drawerOpen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDrawerOpen(false);
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [mobileMenuOpen]);
+  }, [drawerOpen]);
 
-  const handleGlobalSearch = (e: React.FormEvent) => {
-    e.preventDefault();
-    const q = searchTerm.trim();
-    if (!q || !canUseSystemSearch) return;
-    navigate(`/painel/system?q=${encodeURIComponent(q)}`);
-  };
-
-  const handleSignOut = async () => {
+  const handleLogout = async () => {
     await signOut();
     navigate('/');
   };
 
-  const displayName =
-    publicProfile?.nickname ||
-    userDoc?.displayName ||
-    firebaseUser?.displayName ||
-    'Membro';
+  const roleSummary =
+    userDoc?.roles.map((r) => ROLE_LABELS[r] || r).join(' · ') || 'Membro';
 
-  const primaryRoleLabel = ROLE_LABELS[capabilities.roles[0] || 'candidate'];
+  // Atalhos prioritários para a barra inferior no celular (máx. 4 itens para toque confortável)
+  const mobileShortcuts = useMemo(() => {
+    const flat = navGroups.flatMap((g) => g.items);
+    const priorities = [
+      '/painel',
+      '/painel/organizacao',
+      '/painel/competitivo',
+      '/painel/treinamentos',
+      '/painel/treinos',
+      '/painel/notificacoes',
+    ];
+    const selected: typeof flat = [];
+    for (const path of priorities) {
+      const found = flat.find((item) => item.to === path);
+      if (found && !selected.some((s) => s.to === found.to) && selected.length < 4) {
+        selected.push(found);
+      }
+    }
+    return selected.map((item) => ({
+      ...item,
+      shortLabel:
+        item.to === '/painel'
+          ? 'Início'
+          : item.to === '/painel/organizacao'
+            ? 'Equipes'
+            : item.to === '/painel/competitivo'
+              ? 'Competitivo'
+              : item.to === '/painel/treinamentos' || item.to === '/painel/treinos'
+                ? 'Treinos'
+                : item.to === '/painel/notificacoes'
+                  ? 'Avisos'
+                  : item.label,
+    }));
+  }, [navGroups]);
+
+  const renderSidebarNav = (onSelect?: () => void) => (
+    <nav className="flex-1 px-3 py-4 space-y-6 overflow-y-auto" aria-label="Menu do painel">
+      {navGroups.map((group) => (
+        <div key={group.id} className="space-y-1">
+          <p className="px-3 pb-1 text-[11px] font-semibold uppercase tracking-[0.12em] text-[#9292A0]">
+            {group.label}
+          </p>
+          {group.items.map((item) => {
+            const Icon = NAV_ICONS[item.icon];
+            const isNotifications = item.to === '/painel/notificacoes';
+            return (
+              <NavLink
+                key={item.to}
+                to={item.to}
+                end={item.end}
+                onClick={onSelect}
+                className={({ isActive }) =>
+                  `relative flex items-center justify-between gap-2 px-3 min-h-[42px] rounded-md text-sm font-medium transition-colors ${
+                    isActive
+                      ? 'bg-[#202027] text-white border border-white/12 shadow-sm before:content-[""] before:absolute before:left-0 before:top-2 before:bottom-2 before:w-[3px] before:rounded-r before:bg-[#DC172B]'
+                      : 'text-[#B4B4C0] hover:text-white hover:bg-[#1B1B22] border border-transparent'
+                  }`
+                }
+              >
+                {({ isActive }) => (
+                  <>
+                    <span className="flex items-center gap-3 min-w-0">
+                      <Icon
+                        className={`w-4 h-4 shrink-0 ${
+                          isActive ? 'text-[#EF3340]' : 'text-[#9292A0]'
+                        }`}
+                      />
+                      <span className="truncate">{item.label}</span>
+                    </span>
+                    {isNotifications && unreadCount > 0 && (
+                      <span
+                        className="px-1.5 py-0.5 min-w-[20px] text-center rounded bg-[#DC172B] text-[11px] font-mono-tabular font-bold text-white leading-none shrink-0"
+                        aria-label={`${unreadCount} avisos não lidos`}
+                      >
+                        {unreadCount > 99 ? '99+' : unreadCount}
+                      </span>
+                    )}
+                  </>
+                )}
+              </NavLink>
+            );
+          })}
+        </div>
+      ))}
+    </nav>
+  );
+
+  const renderSidebarFooter = () => (
+    <div className="p-3.5 border-t border-white/10 space-y-2.5 bg-[#121216]">
+      <div className="px-2.5 py-2 rounded-md bg-[#0D0D10] border border-white/8">
+        <p className="text-sm font-semibold text-white truncate">
+          {userDoc?.displayName || 'Integrante'}
+        </p>
+        <p className="text-xs text-[#B4B4C0] truncate mt-0.5">{roleSummary}</p>
+        {userDoc?.code && (
+          <p className="text-[11px] font-mono-tabular text-[#9292A0] mt-0.5">
+            {userDoc.code}
+          </p>
+        )}
+      </div>
+
+      <div className="grid grid-cols-2 gap-2">
+        <Link
+          to="/"
+          className="flex items-center justify-center gap-1.5 min-h-[38px] px-2 text-xs font-medium text-[#D4D4D8] hover:text-white bg-[#202027] hover:bg-[#2B2B35] border border-white/10 rounded-md transition-colors whitespace-nowrap"
+        >
+          <ArrowLeft className="w-3.5 h-3.5" />
+          Portal
+        </Link>
+        <button
+          type="button"
+          onClick={() => void handleLogout()}
+          className="flex items-center justify-center gap-1.5 min-h-[38px] px-2 text-xs font-medium text-[#D4D4D8] hover:text-white bg-[#202027] hover:bg-[#DC172B] border border-white/10 hover:border-[#DC172B] rounded-md transition-colors whitespace-nowrap"
+        >
+          <LogOut className="w-3.5 h-3.5" />
+          Sair
+        </button>
+      </div>
+    </div>
+  );
 
   return (
-    <div className="min-h-screen bg-[#0D0D10] text-white flex flex-col md:flex-row">
-      {/* Desktop Sidebar */}
-      <aside
-        className={`hidden md:flex flex-col border-r border-white/8 bg-[#15151A] shrink-0 sticky top-0 h-screen transition-[width] duration-150 ${
-          collapsed ? 'w-[72px]' : 'w-64'
-        }`}
-      >
-        <div className="h-16 px-4 flex items-center justify-between border-b border-white/8 shrink-0">
-          <Link to="/painel" className="flex items-center gap-2.5 min-w-0">
-            <BrandMark logoUrl={siteContent.brandLogoUrl} size="sm" />
-            {!collapsed && (
-              <span className="font-display text-xl font-bold tracking-tight text-white whitespace-nowrap truncate">
-                NXF Painel
-              </span>
-            )}
-          </Link>
-          <button
-            type="button"
-            onClick={() => setCollapsed((c) => !c)}
-            className="p-2 rounded-md bg-[#202027] hover:bg-[#2B2B35] text-[#A1A1AA] hover:text-white transition-colors shrink-0"
-            aria-label={collapsed ? 'Expandir menu lateral' : 'Recolher menu lateral'}
-            title={collapsed ? 'Expandir menu lateral' : 'Recolher menu lateral'}
-          >
-            {collapsed ? (
-              <ChevronRight className="w-4 h-4" />
-            ) : (
-              <ChevronLeft className="w-4 h-4" />
-            )}
-          </button>
+    <div className="min-h-screen bg-[#0D0D10] text-[#F8F8FA] flex flex-col lg:flex-row">
+      {/* Sidebar Desktop */}
+      <aside className="hidden lg:flex lg:w-64 lg:flex-col lg:fixed lg:inset-y-0 bg-[#141419] border-r border-white/10 z-30">
+        <div className="h-16 px-4 flex items-center gap-3 border-b border-white/10">
+          <BrandMark logoUrl={siteContent.brandLogoUrl} size="sm" />
+          <div className="leading-tight min-w-0">
+            <span className="font-display font-bold text-lg text-white block truncate tracking-wide">
+              NXF PAINEL
+            </span>
+            <span className="text-[11px] text-[#9292A0] block truncate">
+              {userDoc?.code || 'NEXO FURY'}
+            </span>
+          </div>
         </div>
 
-        <nav
-          aria-label="Navegação do painel administrativo"
-          className="flex-1 overflow-y-auto px-3 py-5 space-y-6"
-        >
-          {visibleGroups.map((group) => (
-            <div key={group.id} className="space-y-1">
-              {!collapsed ? (
-                <p className="px-2.5 pb-1 text-xs font-semibold text-[#71717A] tracking-wide">
-                  {group.label}
-                </p>
-              ) : (
-                <div className="h-px bg-white/8 mx-2 my-2" aria-hidden="true" />
-              )}
-              {group.items.map((item) => {
-                const Icon = NAV_ICONS[item.icon];
-                return (
-                  <NavLink
-                    key={item.to}
-                    to={item.to}
-                    end={item.end}
-                    title={collapsed ? `${group.label} · ${item.label}` : undefined}
-                    className={({ isActive }) =>
-                      `flex items-center gap-3 px-2.5 min-h-[40px] rounded-md text-sm transition-colors whitespace-nowrap ${
-                        isActive
-                          ? 'bg-[#DC172B] text-white font-semibold'
-                          : 'text-[#D4D4D8] hover:text-white hover:bg-[#202027] font-medium'
-                      }`
-                    }
-                  >
-                    {({ isActive }) => (
-                      <>
-                        <Icon
-                          className={`w-4 h-4 shrink-0 ${
-                            isActive ? 'text-white' : 'text-[#A1A1AA]'
-                          }`}
-                        />
-                        {!collapsed && <span className="truncate">{item.label}</span>}
-                      </>
-                    )}
-                  </NavLink>
-                );
-              })}
-            </div>
-          ))}
-        </nav>
-
-        <div className="p-3 border-t border-white/8 space-y-1 shrink-0">
-          <Link
-            to="/"
-            title={collapsed ? 'Portal Público' : undefined}
-            className="flex items-center gap-2.5 px-2.5 min-h-[40px] rounded-md text-xs font-medium text-[#A1A1AA] hover:text-white hover:bg-[#202027] transition-colors whitespace-nowrap"
-          >
-            <ExternalLink className="w-4 h-4 shrink-0" />
-            {!collapsed && <span>Portal Público</span>}
-          </Link>
-          <button
-            type="button"
-            onClick={() => void handleSignOut()}
-            title={collapsed ? 'Sair da conta' : undefined}
-            className="w-full flex items-center gap-2.5 px-2.5 min-h-[40px] rounded-md text-xs font-medium text-[#A1A1AA] hover:text-[#EF3340] hover:bg-[#202027] transition-colors whitespace-nowrap"
-          >
-            <LogOut className="w-4 h-4 shrink-0" />
-            {!collapsed && <span>Sair da conta</span>}
-          </button>
-        </div>
+        {renderSidebarNav()}
+        {renderSidebarFooter()}
       </aside>
 
-      {/* Main Content Shell */}
-      <div className="flex-1 flex flex-col min-w-0 pb-16 md:pb-0">
-        <header className="h-14 md:h-16 border-b border-white/8 bg-[#0D0D10]/95 backdrop-blur-sm px-3 sm:px-6 flex items-center justify-between gap-3 sticky top-0 z-30">
-          <div className="flex items-center gap-2.5 min-w-0">
+      {/* Menu Recolhível Mobile / Tablet (Drawer) */}
+      {drawerOpen && (
+        <div
+          className="lg:hidden fixed inset-0 z-50 flex"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Navegação do painel"
+        >
+          <div
+            className="fixed inset-0 bg-black/75 backdrop-blur-xs"
+            onClick={() => setDrawerOpen(false)}
+          />
+          <aside className="relative w-72 max-w-[85vw] bg-[#141419] border-r border-white/12 flex flex-col h-full z-10 shadow-2xl">
+            <div className="h-16 px-4 flex items-center justify-between border-b border-white/10">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <BrandMark logoUrl={siteContent.brandLogoUrl} size="sm" />
+                <span className="font-display font-bold text-lg text-white truncate tracking-wide">
+                  NXF PAINEL
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDrawerOpen(false)}
+                aria-label="Fechar menu"
+                className="p-2 min-w-[40px] min-h-[40px] flex items-center justify-center rounded-md text-[#B4B4C0] hover:text-white hover:bg-[#202027]"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            {renderSidebarNav(() => setDrawerOpen(false))}
+            {renderSidebarFooter()}
+          </aside>
+        </div>
+      )}
+
+      {/* Área Principal */}
+      <div className="flex-1 lg:pl-64 flex flex-col min-h-screen">
+        {/* Barra Superior Compacta */}
+        <header className="sticky top-0 z-30 h-14 bg-[#0D0D10]/95 backdrop-blur-md border-b border-white/10 px-4 lg:px-8 flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              onClick={() => setMobileMenuOpen(true)}
-              className="md:hidden min-w-[44px] min-h-[44px] flex items-center justify-center rounded-md bg-[#15151A] border border-white/10 text-[#D4D4D8] hover:text-white transition-colors shrink-0"
+              onClick={() => setDrawerOpen(true)}
               aria-label="Abrir menu do painel"
-              aria-expanded={mobileMenuOpen}
+              className="lg:hidden min-w-[40px] min-h-[40px] -ml-1.5 flex items-center justify-center rounded-md text-[#D4D4D8] hover:text-white hover:bg-[#15151A]"
             >
               <Menu className="w-5 h-5" />
             </button>
 
-            <nav aria-label="Localização atual" className="min-w-0">
-              <ol className="flex items-center gap-2 text-sm min-w-0">
-                <li className="hidden sm:inline text-[#71717A] whitespace-nowrap shrink-0">
-                  {activeMeta?.group.label || 'Painel'}
-                </li>
-                <li
-                  className="hidden sm:inline text-[#52525B] shrink-0"
-                  aria-hidden="true"
-                >
-                  /
-                </li>
-                <li className="font-semibold text-white truncate">
-                  {activeMeta?.item.label || 'Visão geral'}
-                </li>
-              </ol>
-            </nav>
+            <div className="min-w-0 flex items-baseline gap-2">
+              {activeItem && (
+                <>
+                  <span className="hidden sm:inline text-xs font-medium text-[#9292A0]">
+                    {activeItem.group.label}
+                  </span>
+                  <span className="hidden sm:inline text-[#9292A0]">/</span>
+                  <span className="text-sm font-semibold text-white truncate">
+                    {activeItem.item.label}
+                  </span>
+                </>
+              )}
+            </div>
           </div>
 
-          <div className="flex items-center gap-2.5 sm:gap-3 shrink-0">
-            {canUseSystemSearch && (
-              <form
-                onSubmit={handleGlobalSearch}
-                className="hidden lg:block w-64 relative"
-              >
-                <Search className="w-4 h-4 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                <input
-                  type="search"
-                  value={searchTerm}
-                  onChange={(e) => setSearchTerm(e.target.value)}
-                  placeholder="Buscar em Sistema..."
-                  className="w-full bg-[#15151A] border border-white/10 rounded-md pl-9 pr-3 py-1.5 text-sm text-white placeholder:text-[#71717A] focus:border-[#DC172B] focus:outline-none"
-                  aria-label="Buscar no módulo de sistema"
-                />
-              </form>
-            )}
-
+          <div className="flex items-center gap-2 shrink-0">
             <Link
               to="/painel/notificacoes"
-              className="min-w-[40px] min-h-[40px] flex items-center justify-center rounded-md bg-[#15151A] border border-white/10 text-[#A1A1AA] hover:text-white hover:border-white/20 transition-colors"
-              aria-label="Central de avisos"
-              title="Central de avisos"
+              aria-label={
+                unreadCount > 0
+                  ? `Avisos (${unreadCount} não lidos)`
+                  : 'Avisos'
+              }
+              className="relative min-w-[40px] min-h-[40px] px-2.5 flex items-center justify-center gap-1.5 rounded-md text-[#B4B4C0] hover:text-white hover:bg-[#15151A] border border-transparent hover:border-white/10 transition-colors"
             >
               <Bell className="w-4 h-4" />
+              {unreadCount > 0 && (
+                <span className="px-1.5 py-0.5 min-w-[18px] text-center rounded bg-[#DC172B] text-[10px] font-mono-tabular font-bold text-white leading-none">
+                  {unreadCount > 99 ? '99+' : unreadCount}
+                </span>
+              )}
             </Link>
-
             <Link
               to="/painel/perfil"
-              className="flex items-center gap-2.5 pl-2 pr-2.5 sm:pr-3 min-h-[40px] rounded-md bg-[#15151A] border border-white/10 hover:border-white/20 transition-colors"
+              className="hidden sm:inline-flex items-center gap-2 px-3 min-h-[36px] rounded-md bg-[#15151A] hover:bg-[#202027] border border-white/10 text-xs font-medium text-[#E4E4E7] hover:text-white transition-colors"
             >
-              {(() => {
-                const managedAvatar = resolveProfileAvatarUrl(publicProfile?.avatarUrl);
-                return managedAvatar ? (
-                  <img
-                    src={managedAvatar}
-                    alt={displayName}
-                    referrerPolicy="no-referrer"
-                    className="w-7 h-7 rounded object-cover shrink-0"
-                  />
-                ) : (
-                  <div className="w-7 h-7 rounded bg-[#202027] flex items-center justify-center text-xs font-bold text-white shrink-0">
-                    {displayName.slice(0, 1).toUpperCase()}
-                  </div>
-                );
-              })()}
-              <div className="hidden sm:block text-left leading-tight">
-                <p className="text-xs font-semibold text-white max-w-[130px] truncate">
-                  {displayName}
-                </p>
-                <p className="text-[11px] text-[#A1A1AA] max-w-[150px] truncate">
-                  {primaryRoleLabel}
-                </p>
-              </div>
+              <UserCircle className="w-4 h-4 text-[#EF3340]" />
+              <span className="max-w-[140px] truncate">
+                {userDoc?.displayName || 'Perfil'}
+              </span>
+            </Link>
+            <Link
+              to="/"
+              className="lg:hidden inline-flex items-center gap-1 px-2.5 min-h-[36px] rounded-md bg-[#15151A] border border-white/10 text-xs font-medium text-[#D4D4D8] hover:text-white"
+            >
+              Portal
             </Link>
           </div>
         </header>
 
-        <main className="flex-1 px-4 py-5 sm:px-6 sm:py-6 max-w-7xl w-full mx-auto">
+        <main className="flex-1 w-full max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 pb-24 lg:pb-12">
           <Outlet />
         </main>
       </div>
 
-      {/* Mobile Bottom Navigation (<= 15% viewport height, role-aware) */}
+      {/* Navegação Rápida Inferior (Mobile) */}
       <nav
-        aria-label="Ações principais do painel"
-        className="md:hidden fixed bottom-0 inset-x-0 z-40 h-14 bg-[#15151A] border-t border-white/10 flex items-center"
+        aria-label="Atalhos rápidos do painel"
+        className="lg:hidden fixed bottom-0 inset-x-0 z-30 bg-[#141419]/95 backdrop-blur-md border-t border-white/10 grid grid-cols-5 h-16"
       >
         {mobileShortcuts.map((item) => {
           const Icon = NAV_ICONS[item.icon];
+          const isNotifications = item.to === '/painel/notificacoes';
           return (
             <NavLink
               key={item.to}
               to={item.to}
               end={item.end}
               className={({ isActive }) =>
-                `flex-1 flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[11px] transition-colors ${
-                  isActive ? 'text-[#EF3340] font-semibold' : 'text-[#A1A1AA]'
+                `relative flex flex-col items-center justify-center gap-1 text-[11px] font-medium transition-colors ${
+                  isActive ? 'text-white' : 'text-[#9292A0] hover:text-white'
                 }`
               }
             >
-              <Icon className="w-4 h-4" />
-              <span className="truncate max-w-full px-1">{item.shortLabel}</span>
+              {({ isActive }) => (
+                <>
+                  <span className="relative">
+                    <Icon className={`w-4 h-4 ${isActive ? 'text-[#EF3340]' : ''}`} />
+                    {isNotifications && unreadCount > 0 && (
+                      <span className="absolute -top-1.5 -right-2.5 px-1 min-w-[14px] h-[14px] flex items-center justify-center rounded-full bg-[#DC172B] text-[9px] font-mono-tabular font-bold text-white">
+                        {unreadCount > 9 ? '9+' : unreadCount}
+                      </span>
+                    )}
+                  </span>
+                  <span className="truncate max-w-full px-1">{item.shortLabel}</span>
+                </>
+              )}
             </NavLink>
           );
         })}
         <button
           type="button"
-          onClick={() => setMobileMenuOpen(true)}
-          className={`flex-1 flex flex-col items-center justify-center gap-0.5 min-h-[44px] text-[11px] transition-colors ${
-            mobileMenuOpen ? 'text-[#EF3340] font-semibold' : 'text-[#A1A1AA]'
-          }`}
-          aria-label="Abrir todos os módulos"
+          onClick={() => setDrawerOpen(true)}
+          className="flex flex-col items-center justify-center gap-1 text-[11px] font-medium text-[#9292A0] hover:text-white transition-colors"
         >
           <Menu className="w-4 h-4" />
           <span>Menu</span>
         </button>
       </nav>
-
-      {/* Mobile Collapsible Navigation Drawer */}
-      {mobileMenuOpen && (
-        <div
-          className="md:hidden fixed inset-0 z-50 bg-black/75 flex"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Menu do painel NXF"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setMobileMenuOpen(false);
-          }}
-        >
-          <div className="w-80 max-w-[85vw] bg-[#15151A] h-full flex flex-col border-r border-white/10">
-            <div className="px-4 py-3.5 flex items-center justify-between border-b border-white/8">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <BrandMark logoUrl={siteContent.brandLogoUrl} size="sm" />
-                <div className="min-w-0">
-                  <p className="font-display text-lg font-bold text-white leading-tight truncate">
-                    NXF Painel
-                  </p>
-                  <p className="text-xs text-[#A1A1AA] truncate">
-                    {displayName} · {primaryRoleLabel}
-                  </p>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => setMobileMenuOpen(false)}
-                className="min-w-[44px] min-h-[44px] flex items-center justify-center rounded-md bg-[#202027] text-[#D4D4D8] hover:text-white"
-                aria-label="Fechar menu"
-              >
-                <X className="w-5 h-5" />
-              </button>
-            </div>
-
-            {canUseSystemSearch && (
-              <form
-                onSubmit={(e) => {
-                  handleGlobalSearch(e);
-                  setMobileMenuOpen(false);
-                }}
-                className="px-4 pt-3 pb-1"
-              >
-                <div className="relative">
-                  <Search className="w-4 h-4 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                  <input
-                    type="search"
-                    value={searchTerm}
-                    onChange={(e) => setSearchTerm(e.target.value)}
-                    placeholder="Buscar em Sistema..."
-                    className="w-full bg-[#0D0D10] border border-white/12 rounded-md pl-9 pr-3 py-2 text-sm text-white placeholder:text-[#71717A] focus:border-[#DC172B] focus:outline-none"
-                    aria-label="Buscar no módulo de sistema"
-                  />
-                </div>
-              </form>
-            )}
-
-            <nav
-              aria-label="Navegação completa do painel"
-              className="flex-1 overflow-y-auto px-3 py-4 space-y-5"
-            >
-              {visibleGroups.map((group) => (
-                <div key={group.id} className="space-y-1">
-                  <p className="px-2.5 pb-1 text-xs font-semibold text-[#71717A]">
-                    {group.label}
-                  </p>
-                  {group.items.map((item) => {
-                    const Icon = NAV_ICONS[item.icon];
-                    return (
-                      <NavLink
-                        key={item.to}
-                        to={item.to}
-                        end={item.end}
-                        onClick={() => setMobileMenuOpen(false)}
-                        className={({ isActive }) =>
-                          `flex items-center gap-3 px-3 min-h-[44px] rounded-md text-sm transition-colors ${
-                            isActive
-                              ? 'bg-[#DC172B] text-white font-semibold'
-                              : 'text-[#D4D4D8] hover:text-white hover:bg-[#202027] font-medium'
-                          }`
-                        }
-                      >
-                        {({ isActive }) => (
-                          <>
-                            <Icon
-                              className={`w-4 h-4 shrink-0 ${
-                                isActive ? 'text-white' : 'text-[#A1A1AA]'
-                              }`}
-                            />
-                            <span className="truncate">{item.label}</span>
-                          </>
-                        )}
-                      </NavLink>
-                    );
-                  })}
-                </div>
-              ))}
-            </nav>
-
-            <div className="p-3 border-t border-white/8 space-y-2">
-              <Link
-                to="/"
-                onClick={() => setMobileMenuOpen(false)}
-                className="flex items-center justify-center gap-2 min-h-[44px] px-4 bg-[#202027] hover:bg-[#2B2B35] rounded-md text-xs font-semibold text-white transition-colors"
-              >
-                <ExternalLink className="w-4 h-4" />
-                <span>Ir ao Portal Público</span>
-              </Link>
-              <button
-                type="button"
-                onClick={() => void handleSignOut()}
-                className="w-full flex items-center justify-center gap-2 min-h-[44px] px-4 text-xs font-semibold text-[#EF3340] bg-[#202027] hover:bg-[#2B2B35] rounded-md transition-colors"
-              >
-                <LogOut className="w-4 h-4" />
-                <span>Sair da conta</span>
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
 
       <OfflineIndicator />
     </div>

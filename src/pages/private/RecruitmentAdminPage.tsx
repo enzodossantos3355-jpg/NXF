@@ -33,7 +33,7 @@ import {
   RECRUITMENT_FORM_FIELDS,
   TAG_VERIFICATION_ANSWER_KEY,
 } from '../../lib/recruitmentHelpers';
-import { EmptyState, LoadingSkeleton } from '../../components/common/StateViews';
+import { EmptyState, ErrorState, LoadingSkeleton } from '../../components/common/StateViews';
 import {
   AdminFeedbackBanner,
   AdminPageHeader,
@@ -77,6 +77,8 @@ export function RecruitmentAdminPage() {
   const [vacancies, setVacancies] = useState<Vacancy[]>([]);
   const [applications, setApplications] = useState<Application[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState('');
+  const [reloadKey, setReloadKey] = useState(0);
 
   // Filtros da aba Candidaturas
   const [filterTeamId, setFilterTeamId] = useState('all');
@@ -175,9 +177,13 @@ export function RecruitmentAdminPage() {
         setApplications(
           s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Application, 'id'>) }))
         );
+        setLoadError('');
         setLoading(false);
       },
-      () => setLoading(false)
+      (err) => {
+        setLoadError(err.message || 'Não foi possível carregar as candidaturas.');
+        setLoading(false);
+      }
     );
 
     let u4 = () => {};
@@ -223,6 +229,7 @@ export function RecruitmentAdminPage() {
     capabilities.permissions,
     capabilities.canManageRecruitment,
     capabilities.teamIds,
+    reloadKey,
   ]);
 
   const teamNameById = useMemo(() => {
@@ -410,7 +417,7 @@ export function RecruitmentAdminPage() {
         </span>
       );
     }
-    return <span className="text-[11px] text-[#71717A]">Registro legado</span>;
+    return <span className="text-[11px] text-[#9292A0]">Registro legado</span>;
   };
 
   const renderApplicationAnswers = (app: Application) => {
@@ -419,7 +426,7 @@ export function RecruitmentAdminPage() {
       ([k]) => k !== TAG_VERIFICATION_ANSWER_KEY
     );
     if (entries.length === 0) {
-      return <p className="text-xs text-[#71717A]">Sem respostas adicionais registradas.</p>;
+      return <p className="text-xs text-[#9292A0]">Sem respostas adicionais registradas.</p>;
     }
 
     // Ordena os 6 campos oficiais primeiro e preserva eventuais campos de candidaturas antigas
@@ -712,6 +719,12 @@ export function RecruitmentAdminPage() {
 
           {loading ? (
             <LoadingSkeleton rows={4} />
+          ) : loadError ? (
+            <ErrorState
+              title="Falha ao carregar candidaturas"
+              description={loadError}
+              onRetry={() => setReloadKey((k) => k + 1)}
+            />
           ) : filteredApplications.length === 0 ? (
             <EmptyState
               title="Nenhuma candidatura encontrada"
@@ -726,11 +739,11 @@ export function RecruitmentAdminPage() {
               <div
                 className={`${
                   selectedApp ? 'lg:col-span-7' : 'lg:col-span-12'
-                } bg-[#15151A] border border-white/8 rounded-lg overflow-x-auto`}
+                } bg-[#15151A] border border-white/10 rounded-lg overflow-x-auto`}
               >
                 <table className="w-full text-xs">
                   <thead>
-                    <tr className="text-[#71717A] border-b border-white/8">
+                    <tr className="text-[#9292A0] border-b border-white/10">
                       <th className="p-3 text-left">Candidato</th>
                       <th className="p-3 text-left">Brawl Tag</th>
                       <th className="p-3 text-left">Vaga / Equipe</th>
@@ -752,7 +765,7 @@ export function RecruitmentAdminPage() {
                         >
                           <td className="p-3">
                             <p className="font-semibold text-white">{app.applicantName}</p>
-                            <p className="text-[11px] text-[#71717A]">
+                            <p className="text-[11px] text-[#9292A0]">
                               {formatFirestoreDate(app.createdAt)}
                             </p>
                           </td>
@@ -762,7 +775,7 @@ export function RecruitmentAdminPage() {
                           </td>
                           <td className="p-3">
                             <p className="text-[#E4E4E7]">{vac?.title || app.vacancyId}</p>
-                            <p className="text-[11px] text-[#71717A]">
+                            <p className="text-[11px] text-[#9292A0]">
                               {teamNameById.get(app.teamId) || app.teamId}
                             </p>
                           </td>

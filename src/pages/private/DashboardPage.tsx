@@ -3,16 +3,27 @@ import { Link } from 'react-router-dom';
 import {
   AlertCircle,
   ArrowRight,
+  Bell,
+  Calendar,
+  CalendarClock,
+  Check,
   CheckCircle2,
+  Clock,
   RefreshCw,
   Server,
+  Users,
   Wrench,
 } from 'lucide-react';
 import {
   collection,
+  doc,
   limit,
   onSnapshot,
+  orderBy,
   query,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
   where,
 } from 'firebase/firestore';
 import { db } from '../../lib/firebase';
@@ -28,13 +39,21 @@ import {
   fetchMatchTrackerStatus,
   type MatchTrackerCandidateItem,
 } from '../../lib/competitiveService';
+import {
+  formatPtBrDateTime,
+  selectMemberNextMatch,
+  selectMemberNextTraining,
+} from '../../lib/publicPortalHelpers';
 import { ErrorState, LoadingSkeleton } from '../../components/common/StateViews';
 import { AdminPageHeader } from '../../components/common/AdminUi';
 import type {
   Application,
+  Attendance,
   Match,
+  NotificationItem,
   Team,
   TeamMembership,
+  Training,
 } from '../../types/nxf';
 
 type QueryState<T> =
@@ -54,7 +73,7 @@ interface OperationalPendency {
 }
 
 export function DashboardPage() {
-  const { firebaseUser, userDoc, capabilities, systemSettings } = useAuth();
+  const { firebaseUser, userDoc, publicProfile, capabilities, systemSettings } = useAuth();
   const [reloadKey, setReloadKey] = useState(0);
 
   const [teamsState, setTeamsState] = useState<QueryState<Team[]>>({ status: 'loading' });
@@ -70,10 +89,26 @@ export function DashboardPage() {
   const [liveMatchesState, setLiveMatchesState] = useState<QueryState<Match[]>>({
     status: 'loading',
   });
-  const [scheduledMatchesState, setScheduledMatchesState] = useState<QueryState<number>>({
+  const [scheduledMatchesListState, setScheduledMatchesListState] = useState<
+    QueryState<Match[]>
+  >({
     status: 'loading',
   });
-  const [notificationsState, setNotificationsState] = useState<QueryState<number>>({
+  const [memberTrainingsState, setMemberTrainingsState] = useState<QueryState<Training[]>>({
+    status: 'loading',
+  });
+  const [myAttendanceByTraining, setMyAttendanceByTraining] = useState<
+    Record<string, Attendance>
+  >({});
+  const [quickConfirmState, setQuickConfirmState] = useState<
+    | { status: 'idle' }
+    | { status: 'saving' }
+    | { status: 'saved'; message: string }
+    | { status: 'error'; message: string }
+  >({ status: 'idle' });
+  const [unreadNotificationsState, setUnreadNotificationsState] = useState<
+    QueryState<NotificationItem[]>
+  >({
     status: 'loading',
   });
   const [brawlDiagState, setBrawlDiagState] = useState<
@@ -103,8 +138,9 @@ export function DashboardPage() {
     setTeamsState({ status: 'loading' });
     setMembershipsState({ status: 'loading' });
     setLiveMatchesState({ status: 'loading' });
-    setScheduledMatchesState({ status: 'loading' });
-    setNotificationsState({ status: 'loading' });
+    setScheduledMatchesListState({ status: 'loading' });
+    setUnreadNotificationsState({ status: 'loading' });
+    setMemberTrainingsState({ status: 'loading' });
 
     unsubs.push(
       onSnapshot(
@@ -179,10 +215,16 @@ export function DashboardPage() {
           limit(50)
         ),
         (snap) => {
-          setScheduledMatchesState({ status: 'ready', data: snap.size });
+          setScheduledMatchesListState({
+            status: 'ready',
+            data: snap.docs.map((d) => ({
+              id: d.id,
+              ...(d.data() as Omit<Match, 'id'>),
+            })),
+          });
         },
         (err) => {
-          setScheduledMatchesState({
+          setScheduledMatchesListState({
             status: 'error',
             message: err.message || 'Falha ao consultar agenda competitiva.',
           });
@@ -199,14 +241,38 @@ export function DashboardPage() {
           limit(50)
         ),
         (snap) => {
-          setNotificationsState({ status: 'ready', data: snap.size });
+          const items = snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<NotificationItem, 'id'>),
+          }));
+          setUnreadNotificationsState({ status: 'ready', data: items });
         },
         (err) => {
-          setNotificationsState({
+          setUnreadNotificationsState({
             status: 'error',
             message: err.message || 'Falha ao consultar avisos não lidos.',
           });
         }
+      )
+    );
+
+    // Respostas de presença do próprio integrante
+    unsubs.push(
+      onSnapshot(
+        query(
+          collection(db, 'attendance'),
+          where('uid', '==', firebaseUser.uid),
+          limit(50)
+        ),
+        (snap) => {
+          const byTraining: Record<string, Attendance> = {};
+          snap.docs.forEach((d) => {
+            const att = { id: d.id, ...(d.data() as Omit<Attendance, 'id'>) };
+            byTraining[att.trainingId] = att;
+          });
+          setMyAttendanceByTraining(byTraining);
+        },
+        () => {}
       )
     );
 
@@ -351,6 +417,120 @@ export function DashboardPage() {
     return new Set(membershipsState.data.map((m) => m.uid)).size;
   }, [membershipsState]);
 
+  // Equipes vinculadas ao integrante (prioriza capabilities.teamIds e memberships ativos do próprio UID)
+  const memberTeamIds = useMemo(() => {
+    const ids = new Set<string>(capabilities.teamIds);
+    if (firebaseUser && membershipsState.status === 'ready') {
+      membershipsState.data.forEach((m) => {
+        if (m.uid === firebaseUser.uid && m.status === 'active') {
+          ids.add(m.teamId);
+        }
+      });
+    }
+    return Array.from(ids);
+  }, [capabilities.teamIds, firebaseUser, membershipsState]);
+
+  const memberTeamNames = useMemo(() => {
+    if (!activeTeams) return [];
+    const set = new Set(memberTeamIds);
+    return activeTeams.filter((t) => set.has(t.id)).map((t) => t.name);
+  }, [activeTeams, memberTeamIds]);
+
+  const memberTeamIdsKey = memberTeamIds.slice(0, 10).join(',');
+
+  // Próximos treinos da(s) equipe(s) vinculada(s) ao integrante (usa claims + teamMemberships)
+  useEffect(() => {
+    if (!firebaseUser) return;
+    const scoped = memberTeamIdsKey ? memberTeamIdsKey.split(',') : [];
+    if (scoped.length === 0) {
+      setMemberTrainingsState({ status: 'ready', data: [] });
+      return;
+    }
+    setMemberTrainingsState({ status: 'loading' });
+    const unsub = onSnapshot(
+      query(
+        collection(db, 'trainings'),
+        where('teamId', 'in', scoped),
+        orderBy('scheduledAt', 'desc'),
+        limit(20)
+      ),
+      (snap) => {
+        setMemberTrainingsState({
+          status: 'ready',
+          data: snap.docs.map((d) => ({
+            id: d.id,
+            ...(d.data() as Omit<Training, 'id'>),
+          })),
+        });
+      },
+      (err) => {
+        setMemberTrainingsState({
+          status: 'error',
+          message: err.message || 'Falha ao consultar treinos da sua equipe.',
+        });
+      }
+    );
+    return () => unsub();
+  }, [firebaseUser, memberTeamIdsKey, reloadKey]);
+
+  const memberNextTraining = useMemo(() => {
+    if (memberTrainingsState.status !== 'ready') return null;
+    return selectMemberNextTraining(memberTrainingsState.data, memberTeamIds);
+  }, [memberTrainingsState, memberTeamIds]);
+
+  const memberNextMatch = useMemo(() => {
+    const pool: Match[] = [
+      ...(liveMatchesState.status === 'ready' ? liveMatchesState.data : []),
+      ...(scheduledMatchesListState.status === 'ready'
+        ? scheduledMatchesListState.data
+        : []),
+    ];
+    return selectMemberNextMatch(pool, memberTeamIds);
+  }, [liveMatchesState, scheduledMatchesListState, memberTeamIds]);
+
+  const handleQuickConfirmTraining = async (training: Training) => {
+    if (!firebaseUser || quickConfirmState.status === 'saving') return;
+    setQuickConfirmState({ status: 'saving' });
+    const docId = `${training.id}_${firebaseUser.uid}`;
+    const existingAtt = myAttendanceByTraining[training.id];
+    const cleanNick = (
+      publicProfile?.nickname ||
+      userDoc?.displayName ||
+      'Jogador'
+    ).slice(0, 32);
+
+    try {
+      if (existingAtt) {
+        await updateDoc(doc(db, 'attendance', docId), {
+          nickname: cleanNick,
+          playerStatus: 'confirmed',
+          justification: '',
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        await setDoc(doc(db, 'attendance', docId), {
+          trainingId: training.id,
+          teamId: training.teamId,
+          uid: firebaseUser.uid,
+          nickname: cleanNick,
+          playerStatus: 'confirmed',
+          justification: '',
+          coachVerifiedStatus: 'unmarked',
+          updatedAt: serverTimestamp(),
+        });
+      }
+      setQuickConfirmState({
+        status: 'saved',
+        message: 'Presença confirmada e salva.',
+      });
+    } catch {
+      setQuickConfirmState({
+        status: 'error',
+        message: 'Não foi possível salvar sua confirmação. Abra o treino e tente novamente.',
+      });
+    }
+  };
+
   // Constrói lista confirmada de pendências operacionais
   const pendencies = useMemo<OperationalPendency[]>(() => {
     const items: OperationalPendency[] = [];
@@ -456,8 +636,11 @@ export function DashboardPage() {
       });
     }
 
-    if (notificationsState.status === 'ready' && notificationsState.data > 0) {
-      const count = notificationsState.data;
+    if (
+      unreadNotificationsState.status === 'ready' &&
+      unreadNotificationsState.data.length > 0
+    ) {
+      const count = unreadNotificationsState.data.length;
       items.push({
         id: 'unread-notifications',
         title: 'Avisos não lidos na sua conta',
@@ -496,7 +679,7 @@ export function DashboardPage() {
     applicationsState,
     trackerState,
     liveMatchesState,
-    notificationsState,
+    unreadNotificationsState,
     userDoc?.brawlTagStatus,
   ]);
 
@@ -517,8 +700,8 @@ export function DashboardPage() {
     if (capabilities.canManageCompetitive && liveMatchesState.status === 'error') {
       errors.push({ label: 'Partidas em andamento', message: liveMatchesState.message });
     }
-    if (notificationsState.status === 'error') {
-      errors.push({ label: 'Avisos', message: notificationsState.message });
+    if (unreadNotificationsState.status === 'error') {
+      errors.push({ label: 'Avisos', message: unreadNotificationsState.message });
     }
     return errors;
   }, [
@@ -527,7 +710,7 @@ export function DashboardPage() {
     applicationsState,
     trackerState,
     liveMatchesState,
-    notificationsState,
+    unreadNotificationsState,
     capabilities.canManageRecruitment,
     capabilities.canManageCompetitive,
   ]);
@@ -535,7 +718,7 @@ export function DashboardPage() {
   const isCheckingPendencies =
     teamsState.status === 'loading' ||
     membershipsState.status === 'loading' ||
-    notificationsState.status === 'loading' ||
+    unreadNotificationsState.status === 'loading' ||
     (capabilities.canManageRecruitment && applicationsState.status === 'loading') ||
     (capabilities.canManageCompetitive &&
       (trackerState.status === 'loading' || liveMatchesState.status === 'loading'));
@@ -592,10 +775,322 @@ export function DashboardPage() {
         }
       />
 
+      {/* Área do Integrante: Próximo Treino, Próxima Partida e Avisos Não Lidos */}
+      <section aria-labelledby="member-agenda-heading" className="space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-baseline justify-between gap-1">
+          <div>
+            <h2
+              id="member-agenda-heading"
+              className="font-display text-2xl font-bold text-white"
+            >
+              Agenda do Integrante
+            </h2>
+            <p className="text-sm text-[#A1A1AA]">
+              {memberTeamNames.length > 0
+                ? `Compromissos vinculados a: ${memberTeamNames.join(', ')}.`
+                : 'Seus próximos compromissos de treino, partida e avisos.'}
+            </p>
+          </div>
+          {memberTeamIds.length > 0 && (
+            <Link
+              to="/painel/treinamentos"
+              className="text-xs text-[#A1A1AA] hover:text-white whitespace-nowrap"
+            >
+              Ver todos os treinos
+            </Link>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+          {/* Card 1: Próximo Treino */}
+          <div className="bg-[#15151A] border border-white/10 rounded-lg p-5 flex flex-col justify-between gap-4">
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-[#EF3340]">
+                  <CalendarClock className="w-3.5 h-3.5" />
+                  Próximo treino
+                </span>
+                {memberNextTraining && (
+                  <span className="font-mono-tabular text-[#A1A1AA]">
+                    {memberNextTraining.durationMinutes
+                      ? `${memberNextTraining.durationMinutes} min`
+                      : ''}
+                  </span>
+                )}
+              </div>
+
+              {memberTeamIds.length === 0 ? (
+                <div className="space-y-1.5">
+                  <p className="text-sm font-semibold text-white">
+                    Sem equipe vinculada
+                  </p>
+                  <p className="text-xs text-[#A1A1AA] leading-relaxed">
+                    Assim que sua conta for vinculada a uma equipe ativa pela organização, os treinos aparecerão aqui.
+                  </p>
+                </div>
+              ) : memberTrainingsState.status === 'loading' ? (
+                <LoadingSkeleton rows={1} />
+              ) : memberTrainingsState.status === 'error' ? (
+                <p className="text-xs text-[#EF3340]">{memberTrainingsState.message}</p>
+              ) : !memberNextTraining ? (
+                <div className="space-y-1">
+                  <p className="text-sm font-semibold text-white">
+                    Nenhum treino agendado
+                  </p>
+                  <p className="text-xs text-[#A1A1AA]">
+                    Sua equipe ainda não possui sessões futuras agendadas.
+                  </p>
+                </div>
+              ) : (
+                (() => {
+                  const dt = formatPtBrDateTime(memberNextTraining.scheduledAt);
+                  const myAtt = myAttendanceByTraining[memberNextTraining.id];
+                  const statusLabel =
+                    myAtt?.playerStatus === 'confirmed'
+                      ? 'Presença confirmada'
+                      : myAtt?.playerStatus === 'declined'
+                        ? 'Ausência justificada'
+                        : 'Aguardando sua confirmação';
+                  return (
+                    <div className="space-y-2">
+                      <p className="text-xs text-[#A1A1AA]">
+                        {memberNextTraining.teamName || memberNextTraining.teamId} ·{' '}
+                        <span className="font-mono-tabular text-[#E4E4E7]">
+                          {dt.fullLabel}
+                        </span>
+                      </p>
+                      <h3 className="text-base font-bold text-white leading-snug">
+                        {memberNextTraining.title}
+                      </h3>
+                      <p
+                        className={`text-xs font-medium ${
+                          myAtt?.playerStatus === 'confirmed'
+                            ? 'text-emerald-400'
+                            : myAtt?.playerStatus === 'declined'
+                              ? 'text-amber-400'
+                              : 'text-[#D4D4D8]'
+                        }`}
+                      >
+                        Sua resposta: {statusLabel}
+                      </p>
+                      {quickConfirmState.status === 'saved' && (
+                        <p className="text-xs text-emerald-400">
+                          {quickConfirmState.message}
+                        </p>
+                      )}
+                      {quickConfirmState.status === 'error' && (
+                        <p className="text-xs text-[#EF3340]">
+                          {quickConfirmState.message}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-white/8">
+              {memberNextTraining ? (
+                <>
+                  {myAttendanceByTraining[memberNextTraining.id]?.playerStatus !==
+                    'confirmed' && (
+                    <button
+                      type="button"
+                      disabled={quickConfirmState.status === 'saving'}
+                      onClick={() => void handleQuickConfirmTraining(memberNextTraining)}
+                      className="inline-flex items-center justify-center gap-1.5 px-3.5 min-h-[42px] bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 text-white text-xs font-semibold rounded-md transition-colors flex-1 sm:flex-initial"
+                    >
+                      <Check className="w-3.5 h-3.5" />
+                      {quickConfirmState.status === 'saving'
+                        ? 'Salvando...'
+                        : 'Confirmar presença'}
+                    </button>
+                  )}
+                  <Link
+                    to={`/painel/treinamentos?training=${encodeURIComponent(memberNextTraining.id)}`}
+                    className="inline-flex items-center justify-center gap-1.5 px-3.5 min-h-[42px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-xs font-semibold text-white rounded-md transition-colors flex-1 sm:flex-initial"
+                  >
+                    <span>Abrir treino</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </Link>
+                </>
+              ) : memberTeamIds.length === 0 ? (
+                <Link
+                  to={capabilities.canManageOrg ? '/painel/organizacao' : '/painel/perfil'}
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#E4E4E7] hover:text-white"
+                >
+                  <Users className="w-3.5 h-3.5" />
+                  <span>
+                    {capabilities.canManageOrg
+                      ? 'Gerenciar vínculos de elenco'
+                      : 'Ver meu perfil'}
+                  </span>
+                </Link>
+              ) : (
+                <Link
+                  to="/painel/treinamentos"
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#E4E4E7] hover:text-white"
+                >
+                  <span>Abrir agenda de treinos</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </Link>
+              )}
+            </div>
+          </div>
+
+          {/* Card 2: Próxima Partida da Equipe */}
+          <div className="bg-[#15151A] border border-white/10 rounded-lg p-5 flex flex-col justify-between gap-4">
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-[#EF3340]">
+                  <Calendar className="w-3.5 h-3.5" />
+                  Próxima partida
+                </span>
+                {memberNextMatch && (
+                  <span className="font-mono-tabular text-[#A1A1AA]">
+                    {memberNextMatch.format}
+                  </span>
+                )}
+              </div>
+
+              {memberTeamIds.length === 0 ? (
+                <div className="space-y-1.5">
+                  <p className="text-sm font-semibold text-white">
+                    Sem vínculo competitivo
+                  </p>
+                  <p className="text-xs text-[#A1A1AA] leading-relaxed">
+                    Os confrontos da sua equipe serão listados aqui após a vinculação ao elenco.
+                  </p>
+                </div>
+              ) : scheduledMatchesListState.status === 'loading' ? (
+                <LoadingSkeleton rows={1} />
+              ) : scheduledMatchesListState.status === 'error' ? (
+                <p className="text-xs text-[#EF3340]">
+                  {scheduledMatchesListState.message}
+                </p>
+              ) : !memberNextMatch ? (
+                <div className="space-y-1">
+                  <p className="text-sm font-semibold text-white">
+                    Nenhuma partida agendada
+                  </p>
+                  <p className="text-xs text-[#A1A1AA]">
+                    Não há confrontos futuros cadastrados para a sua equipe no momento.
+                  </p>
+                </div>
+              ) : (
+                (() => {
+                  const dt = formatPtBrDateTime(memberNextMatch.scheduledAt);
+                  return (
+                    <div className="space-y-2">
+                      <p className="text-xs text-[#A1A1AA]">
+                        {memberNextMatch.tournamentName || 'Confronto oficial NXF'}
+                        {memberNextMatch.status === 'live_manual'
+                          ? ' · Em andamento'
+                          : ''}
+                      </p>
+                      <h3 className="text-base font-bold text-white leading-snug">
+                        {memberNextMatch.teamAName || memberNextMatch.teamName} vs{' '}
+                        {memberNextMatch.teamBName || memberNextMatch.opponentName}
+                      </h3>
+                      <p className="text-xs font-mono-tabular text-[#D4D4D8] inline-flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-[#A1A1AA]" />
+                        {dt.fullLabel}
+                      </p>
+                    </div>
+                  );
+                })()
+              )}
+            </div>
+
+            <div className="pt-3 border-t border-white/8">
+              {memberNextMatch ? (
+                <Link
+                  to={
+                    memberNextMatch.isPublic
+                      ? `/competitivo/partidas/${encodeURIComponent(memberNextMatch.id)}`
+                      : `/painel/competitivo?tab=matches&match=${encodeURIComponent(memberNextMatch.id)}`
+                  }
+                  className="inline-flex items-center justify-center gap-1.5 px-3.5 min-h-[42px] bg-[#202027] hover:bg-[#DC172B] border border-white/10 text-xs font-semibold text-white rounded-md transition-colors w-full sm:w-auto"
+                >
+                  <span>Ver detalhes da partida</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </Link>
+              ) : (
+                <Link
+                  to="/competitivo"
+                  className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#E4E4E7] hover:text-white"
+                >
+                  <span>Consultar calendário público</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </Link>
+              )}
+            </div>
+          </div>
+
+          {/* Card 3: Avisos Não Lidos */}
+          <div className="bg-[#15151A] border border-white/10 rounded-lg p-5 flex flex-col justify-between gap-4">
+            <div className="space-y-2.5">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 font-semibold text-[#EF3340]">
+                  <Bell className="w-3.5 h-3.5" />
+                  Avisos não lidos
+                </span>
+                {unreadNotificationsState.status === 'ready' && (
+                  <span className="font-mono-tabular font-bold text-white">
+                    {unreadNotificationsState.data.length}
+                  </span>
+                )}
+              </div>
+
+              {unreadNotificationsState.status === 'loading' ? (
+                <LoadingSkeleton rows={1} />
+              ) : unreadNotificationsState.status === 'error' ? (
+                <p className="text-xs text-[#EF3340]">
+                  {unreadNotificationsState.message}
+                </p>
+              ) : unreadNotificationsState.data.length === 0 ? (
+                <div className="space-y-1">
+                  <p className="text-sm font-semibold text-white">
+                    Tudo lido por aqui
+                  </p>
+                  <p className="text-xs text-[#A1A1AA]">
+                    Você não possui comunicados ou alertas pendentes de leitura.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  <p className="text-sm font-bold text-white line-clamp-1">
+                    {unreadNotificationsState.data[0].title}
+                  </p>
+                  <p className="text-xs text-[#A1A1AA] line-clamp-2">
+                    {unreadNotificationsState.data[0].body}
+                  </p>
+                  {unreadNotificationsState.data.length > 1 && (
+                    <p className="text-[11px] font-mono-tabular text-[#71717A]">
+                      +{unreadNotificationsState.data.length - 1} outro(s) aviso(s) não lido(s)
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+
+            <div className="pt-3 border-t border-white/8">
+              <Link
+                to="/painel/notificacoes"
+                className="inline-flex items-center justify-center gap-1.5 px-3.5 min-h-[42px] bg-[#202027] hover:bg-[#DC172B] border border-white/10 text-xs font-semibold text-white rounded-md transition-colors w-full sm:w-auto"
+              >
+                <span>Abrir avisos</span>
+                <ArrowRight className="w-3.5 h-3.5" />
+              </Link>
+            </div>
+          </div>
+        </div>
+      </section>
+
       {/* Faixa de Indicadores Confirmados (zero só após consulta bem-sucedida) */}
       <section aria-label="Resumo operacional" className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-        <div className="bg-[#15151A] border border-white/8 rounded-lg p-4 space-y-1.5">
-          <p className="text-xs text-[#A1A1AA]">Equipes ativas</p>
+        <div className="bg-[#15151A] border border-white/10 rounded-lg p-4 space-y-1.5">
+          <p className="text-xs text-[#B4B4C0]">Equipes ativas</p>
           <div>
             {renderMetricValue(
               teamsState.status,
@@ -604,33 +1099,33 @@ export function DashboardPage() {
           </div>
         </div>
 
-        <div className="bg-[#15151A] border border-white/8 rounded-lg p-4 space-y-1">
-          <p className="text-xs text-[#A1A1AA]">Integrantes esportivos</p>
+        <div className="bg-[#15151A] border border-white/10 rounded-lg p-4 space-y-1">
+          <p className="text-xs text-[#B4B4C0]">Integrantes esportivos</p>
           <div>
             {renderMetricValue(membershipsState.status, uniqueSportingMembersCount)}
           </div>
-          <p className="text-[11px] text-[#71717A]">Exclui perfis somente admin</p>
+          <p className="text-xs text-[#9292A0]">Exclui perfis somente admin</p>
         </div>
 
-        <div className="bg-[#15151A] border border-white/8 rounded-lg p-4 space-y-1.5">
-          <p className="text-xs text-[#A1A1AA]">Partidas agendadas</p>
+        <div className="bg-[#15151A] border border-white/10 rounded-lg p-4 space-y-1.5">
+          <p className="text-xs text-[#B4B4C0]">Partidas agendadas</p>
           <div>
             {renderMetricValue(
-              scheduledMatchesState.status,
-              scheduledMatchesState.status === 'ready'
-                ? scheduledMatchesState.data
+              scheduledMatchesListState.status,
+              scheduledMatchesListState.status === 'ready'
+                ? scheduledMatchesListState.data.length
                 : undefined
             )}
           </div>
         </div>
 
-        <div className="bg-[#15151A] border border-white/8 rounded-lg p-4 space-y-1.5">
-          <p className="text-xs text-[#A1A1AA]">Avisos não lidos</p>
+        <div className="bg-[#15151A] border border-white/10 rounded-lg p-4 space-y-1.5">
+          <p className="text-xs text-[#B4B4C0]">Avisos não lidos</p>
           <div>
             {renderMetricValue(
-              notificationsState.status,
-              notificationsState.status === 'ready'
-                ? notificationsState.data
+              unreadNotificationsState.status,
+              unreadNotificationsState.status === 'ready'
+                ? unreadNotificationsState.data.length
                 : undefined
             )}
           </div>
@@ -842,11 +1337,11 @@ export function DashboardPage() {
       )}
 
       {/* Atalhos Secundários de Módulos (discretos para não duplicar o menu lateral) */}
-      <section aria-labelledby="shortcuts-heading" className="pt-2 border-t border-white/8 space-y-3">
+      <section aria-labelledby="shortcuts-heading" className="pt-3 border-t border-white/10 space-y-3">
         <div className="flex items-baseline justify-between">
           <h2
             id="shortcuts-heading"
-            className="text-sm font-semibold text-[#A1A1AA]"
+            className="text-sm font-semibold text-[#B4B4C0]"
           >
             Acesso direto aos módulos autorizados
           </h2>
@@ -856,15 +1351,15 @@ export function DashboardPage() {
             <Link
               key={shortcut.to}
               to={shortcut.to}
-              className="px-3.5 py-3 rounded-md bg-[#15151A]/70 hover:bg-[#202027] border border-white/6 hover:border-white/14 flex items-center justify-between gap-2 transition-colors"
+              className="px-3.5 py-3 rounded-md bg-[#15151A] hover:bg-[#202027] border border-white/10 hover:border-white/20 flex items-center justify-between gap-2 transition-colors"
             >
               <div className="min-w-0">
-                <p className="text-xs text-[#71717A] truncate">{shortcut.groupLabel}</p>
+                <p className="text-xs text-[#9292A0] truncate">{shortcut.groupLabel}</p>
                 <p className="text-sm font-medium text-[#E4E4E7] truncate">
                   {shortcut.label}
                 </p>
               </div>
-              <ArrowRight className="w-3.5 h-3.5 text-[#71717A] shrink-0" />
+              <ArrowRight className="w-3.5 h-3.5 text-[#9292A0] shrink-0" />
             </Link>
           ))}
         </div>

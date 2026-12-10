@@ -25,7 +25,7 @@ import { db } from '../../lib/firebase';
 import { apiFetch } from '../../lib/apiClient';
 import { resolveProfileAvatarUrl } from '../../lib/profileMedia';
 import { useAuth } from '../../context/AuthContext';
-import { EmptyState, LoadingSkeleton } from '../../components/common/StateViews';
+import { EmptyState, ErrorState, LoadingSkeleton } from '../../components/common/StateViews';
 import { BLUEPRINT_LIMITS, type PublicProfile } from '../../types/nxf';
 
 type AuthMode = 'login' | 'register';
@@ -50,6 +50,8 @@ export function EntryPage() {
 
   const [profiles, setProfiles] = useState<PublicProfile[]>([]);
   const [loadingProfiles, setLoadingProfiles] = useState(true);
+  const [profilesError, setProfilesError] = useState('');
+  const [reloadKey, setReloadKey] = useState(0);
   const [searchTerm, setSearchTerm] = useState('');
   const [page, setPage] = useState(1);
 
@@ -78,6 +80,8 @@ export function EntryPage() {
   const [bootstrapSuccess, setBootstrapSuccess] = useState('');
 
   useEffect(() => {
+    setLoadingProfiles(true);
+    setProfilesError('');
     const q = query(
       collection(db, 'publicProfiles'),
       where('isActiveMember', '==', true),
@@ -94,14 +98,15 @@ export function EntryPage() {
         );
         setLoadingProfiles(false);
       },
-      () => {
+      (err) => {
         setProfiles([]);
+        setProfilesError(err.message || 'Não foi possível carregar o seletor de perfis.');
         setLoadingProfiles(false);
       }
     );
 
     return () => unsub();
-  }, []);
+  }, [reloadKey]);
 
   useEffect(() => {
     void apiFetch<BootstrapStatusResponse>('/api/admin/bootstrap-status', {
@@ -110,6 +115,15 @@ export function EntryPage() {
       .then((res) => setBootstrapStatus(res))
       .catch(() => setBootstrapStatus(null));
   }, []);
+
+  useEffect(() => {
+    if (!showBootstrapModal) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !bootstrapLoading) setShowBootstrapModal(false);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [showBootstrapModal, bootstrapLoading]);
 
   const filteredProfiles = useMemo(() => {
     const q = searchTerm.trim().toLowerCase();
@@ -208,15 +222,15 @@ export function EntryPage() {
 
   return (
     <div className="max-w-6xl mx-auto px-4 sm:px-6 py-10 space-y-8">
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-white/8 pb-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-white/10 pb-6">
         <div className="space-y-1.5">
           <p className="text-xs font-semibold text-[#EF3340] uppercase tracking-wider">
             Acesso Institucional
           </p>
-          <h1 className="font-display text-3xl sm:text-4xl font-bold text-white">
+          <h1 className="font-display text-3xl sm:text-5xl font-bold text-white leading-tight">
             Entrada de Membros e Contas
           </h1>
-          <p className="text-sm text-[#A1A1AA] max-w-2xl">
+          <p className="text-sm text-[#B4B4C0] max-w-2xl leading-relaxed">
             Selecione um perfil da organização para entrar informando apenas sua senha, ou utilize Outra conta / Criar conta para visitantes e candidatos.
           </p>
         </div>
@@ -225,7 +239,7 @@ export function EntryPage() {
           {firebaseUser && (
             <Link
               to={capabilities.isOfficialMember ? '/painel' : '/minha-conta'}
-              className="px-4 py-2 bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-xs font-semibold rounded-md whitespace-nowrap"
+              className="inline-flex items-center px-4 min-h-[42px] bg-[#202027] hover:bg-[#2B2B35] border border-white/12 text-xs font-semibold text-white rounded-md whitespace-nowrap transition-colors"
             >
               {capabilities.isOfficialMember ? 'Ir ao meu painel' : 'Minha conta'}
             </Link>
@@ -240,7 +254,7 @@ export function EntryPage() {
               setCode('');
               setPassword('');
             }}
-            className="inline-flex items-center gap-2 px-4 py-2 bg-[#DC172B] hover:bg-[#EF3340] text-white text-xs font-semibold rounded-md transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-2 px-4 min-h-[42px] bg-[#DC172B] hover:bg-[#EF3340] text-white text-xs font-semibold rounded-md transition-colors whitespace-nowrap"
           >
             <UserPlus className="w-4 h-4" />
             Outra conta / Criar conta
@@ -253,7 +267,7 @@ export function EntryPage() {
         <div className="space-y-6">
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div className="relative w-full sm:max-w-sm">
-              <Search className="w-4 h-4 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <Search className="w-4 h-4 text-[#9292A0] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               <input
                 type="search"
                 value={searchTerm}
@@ -262,10 +276,10 @@ export function EntryPage() {
                   setPage(1);
                 }}
                 placeholder="Buscar perfil por nome ou cargo..."
-                className="w-full bg-[#15151A] border border-white/10 rounded-md pl-9 pr-3 py-2 text-sm text-white placeholder:text-[#71717A] focus:border-[#DC172B] focus:outline-none"
+                className="w-full min-h-[42px] bg-[#15151A] border border-white/12 rounded-md pl-9 pr-3 py-2 text-sm text-white placeholder:text-[#9292A0] focus:border-[#DC172B] focus:outline-none"
               />
             </div>
-            <p className="text-xs text-[#A1A1AA] font-mono-tabular">
+            <p className="text-xs text-[#B4B4C0] font-mono-tabular">
               {filteredProfiles.length}{' '}
               {filteredProfiles.length === 1
                 ? 'perfil visível'
@@ -275,11 +289,19 @@ export function EntryPage() {
 
           {loadingProfiles && profiles.length === 0 ? (
             <LoadingSkeleton rows={2} />
-          ) : null}
-
-          {!loadingProfiles && paginatedProfiles.length === 0 ? (
+          ) : profilesError ? (
+            <ErrorState
+              title="Falha ao carregar perfis"
+              description={profilesError}
+              onRetry={() => setReloadKey((k) => k + 1)}
+            />
+          ) : paginatedProfiles.length === 0 ? (
             <EmptyState
-              title="Nenhum perfil oficial publicado no seletor"
+              title={
+                searchTerm.trim()
+                  ? 'Nenhum perfil encontrado para essa busca'
+                  : 'Nenhum perfil oficial publicado no seletor'
+              }
               description="Utilize Outra conta / Criar conta para entrar com seu Code e Senha."
             />
           ) : (
@@ -289,6 +311,7 @@ export function EntryPage() {
                   const isAdminProfile =
                     profile.publicRole === 'Administração NXF' ||
                     profile.publicRole === 'Administrador Principal';
+                  const managedAvatar = resolveProfileAvatarUrl(profile.avatarUrl);
                   return (
                     <button
                       key={profile.uid}
@@ -301,32 +324,29 @@ export function EntryPage() {
                         setPassword('');
                         setErrorMsg('');
                       }}
-                      className="group bg-[#15151A] hover:bg-[#202027] border border-white/8 hover:border-[#DC172B]/70 rounded-lg p-5 text-left transition-colors flex flex-col items-center text-center gap-3"
+                      className="group bg-[#15151A] hover:bg-[#1C1C23] border border-white/10 hover:border-[#DC172B]/70 rounded-lg p-5 text-left transition-colors flex flex-col items-center text-center gap-3"
                     >
-                      {(() => {
-                        const managedAvatar = resolveProfileAvatarUrl(profile.avatarUrl);
-                        return managedAvatar ? (
-                          <img
-                            src={managedAvatar}
-                            alt={profile.nickname || profile.publicRole}
-                            referrerPolicy="no-referrer"
-                            className="w-20 h-20 rounded-full object-cover border border-white/10"
-                          />
-                        ) : (
-                          <div className="w-20 h-20 rounded-full bg-[#202027] border border-white/10 flex items-center justify-center">
-                            {isAdminProfile ? (
-                              <Shield className="w-8 h-8 text-[#EF3340]" />
-                            ) : (
-                              <Users className="w-7 h-7 text-[#A1A1AA]" />
-                            )}
-                          </div>
-                        );
-                      })()}
+                      {managedAvatar ? (
+                        <img
+                          src={managedAvatar}
+                          alt={profile.nickname || profile.publicRole}
+                          referrerPolicy="no-referrer"
+                          className="w-20 h-20 rounded-full object-cover border border-white/15 group-hover:border-[#DC172B]/60 transition-colors"
+                        />
+                      ) : (
+                        <div className="w-20 h-20 rounded-full bg-[#202027] border border-white/12 group-hover:border-[#DC172B]/50 flex items-center justify-center transition-colors">
+                          {isAdminProfile ? (
+                            <Shield className="w-8 h-8 text-[#EF3340]" />
+                          ) : (
+                            <Users className="w-7 h-7 text-[#B4B4C0]" />
+                          )}
+                        </div>
+                      )}
                       <div className="space-y-0.5 min-w-0 w-full">
                         <p className="text-sm font-bold text-white truncate">
                           {profile.nickname}
                         </p>
-                        <p className="text-xs text-[#A1A1AA] truncate">
+                        <p className="text-xs text-[#B4B4C0] truncate">
                           {profile.publicRole}
                         </p>
                       </div>
@@ -341,19 +361,19 @@ export function EntryPage() {
                     type="button"
                     disabled={page <= 1}
                     onClick={() => setPage((p) => Math.max(1, p - 1))}
-                    className="p-2 rounded bg-[#15151A] border border-white/10 disabled:opacity-40"
+                    className="p-2.5 rounded-md bg-[#15151A] border border-white/12 hover:bg-[#202027] disabled:opacity-40"
                     aria-label="Página anterior"
                   >
                     <ChevronLeft className="w-4 h-4" />
                   </button>
-                  <span className="text-xs font-mono-tabular text-[#A1A1AA]">
+                  <span className="text-xs font-mono-tabular text-[#B4B4C0]">
                     Página {page} de {totalPages}
                   </span>
                   <button
                     type="button"
                     disabled={page >= totalPages}
                     onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-                    className="p-2 rounded bg-[#15151A] border border-white/10 disabled:opacity-40"
+                    className="p-2.5 rounded-md bg-[#15151A] border border-white/12 hover:bg-[#202027] disabled:opacity-40"
                     aria-label="Próxima página"
                   >
                     <ChevronRight className="w-4 h-4" />
@@ -364,13 +384,13 @@ export function EntryPage() {
           )}
 
           {bootstrapStatus?.needsBootstrap && (
-            <div className="bg-[#15151A] border border-[#DC172B]/40 rounded-lg p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div className="space-y-0.5">
+            <div className="bg-[#15151A] border border-[#DC172B]/45 rounded-lg p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="space-y-1">
                 <p className="text-xs font-semibold text-white flex items-center gap-2">
                   <Shield className="w-4 h-4 text-[#EF3340]" />
                   Nenhum Administrador Principal ativo encontrado
                 </p>
-                <p className="text-xs text-[#A1A1AA]">
+                <p className="text-xs text-[#B4B4C0]">
                   {bootstrapStatus.bootstrapSecretConfigured
                     ? 'Configure o primeiro Administrador Principal com a chave BOOTSTRAP_ADMIN_SECRET definida no servidor.'
                     : 'Defina BOOTSTRAP_ADMIN_SECRET no backend Render ou execute scripts/bootstrap-admin.mjs com Firebase Admin SDK.'}
@@ -384,7 +404,7 @@ export function EntryPage() {
                     setBootstrapSuccess('');
                     setShowBootstrapModal(true);
                   }}
-                  className="px-4 py-2 bg-[#DC172B] hover:bg-[#EF3340] text-white text-xs font-semibold rounded-md whitespace-nowrap"
+                  className="px-4 min-h-[42px] bg-[#DC172B] hover:bg-[#EF3340] text-white text-xs font-semibold rounded-md whitespace-nowrap"
                 >
                   Configurar primeiro administrador
                 </button>
@@ -396,7 +416,7 @@ export function EntryPage() {
 
       {/* Formulário de autenticação */}
       {authPanelActive && (
-        <div className="max-w-md mx-auto bg-[#15151A] border border-white/10 rounded-lg p-6 space-y-5">
+        <div className="max-w-md mx-auto bg-[#15151A] border border-white/12 rounded-lg p-6 space-y-5">
           <button
             type="button"
             onClick={() => {
@@ -404,14 +424,14 @@ export function EntryPage() {
               setShowOtherAccountForm(false);
               setErrorMsg('');
             }}
-            className="inline-flex items-center gap-1.5 text-xs text-[#A1A1AA] hover:text-white"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-[#B4B4C0] hover:text-white"
           >
             <ArrowLeft className="w-3.5 h-3.5" />
             Voltar ao seletor de perfis
           </button>
 
           {selectedProfile ? (
-            <div className="flex items-center gap-3.5 pb-4 border-b border-white/8">
+            <div className="flex items-center gap-3.5 pb-4 border-b border-white/10">
               {(() => {
                 const managedAvatar = resolveProfileAvatarUrl(selectedProfile.avatarUrl);
                 return managedAvatar ? (
@@ -419,10 +439,10 @@ export function EntryPage() {
                     src={managedAvatar}
                     alt={selectedProfile.nickname || selectedProfile.publicRole}
                     referrerPolicy="no-referrer"
-                    className="w-12 h-12 rounded-full object-cover border border-white/10"
+                    className="w-12 h-12 rounded-full object-cover border border-white/15"
                   />
                 ) : (
-                  <div className="w-12 h-12 rounded-full bg-[#202027] flex items-center justify-center font-bold text-white">
+                  <div className="w-12 h-12 rounded-full bg-[#202027] border border-white/12 flex items-center justify-center font-bold text-white">
                     {selectedProfile.nickname.slice(0, 1).toUpperCase()}
                   </div>
                 );
@@ -431,21 +451,23 @@ export function EntryPage() {
                 <h2 className="text-lg font-bold text-white">
                   {selectedProfile.nickname}
                 </h2>
-                <p className="text-xs text-[#A1A1AA]">
+                <p className="text-xs text-[#B4B4C0]">
                   {selectedProfile.publicRole} · Digite apenas sua senha para entrar
                 </p>
               </div>
             </div>
           ) : (
-            <div className="flex items-center gap-2 border-b border-white/8 pb-3">
+            <div className="flex items-center gap-2 border-b border-white/10 pb-3">
               <button
                 type="button"
                 onClick={() => {
                   setMode('login');
                   setErrorMsg('');
                 }}
-                className={`px-3 py-1.5 text-xs font-semibold rounded ${
-                  mode === 'login' ? 'bg-[#DC172B] text-white' : 'text-[#A1A1AA] hover:text-white'
+                className={`px-3.5 min-h-[38px] text-xs font-semibold rounded-md transition-colors ${
+                  mode === 'login'
+                    ? 'bg-[#DC172B] text-white'
+                    : 'text-[#B4B4C0] hover:text-white hover:bg-white/5'
                 }`}
               >
                 Entrar com Code
@@ -456,10 +478,10 @@ export function EntryPage() {
                   setMode('register');
                   setErrorMsg('');
                 }}
-                className={`px-3 py-1.5 text-xs font-semibold rounded ${
+                className={`px-3.5 min-h-[38px] text-xs font-semibold rounded-md transition-colors ${
                   mode === 'register'
                     ? 'bg-[#DC172B] text-white'
-                    : 'text-[#A1A1AA] hover:text-white'
+                    : 'text-[#B4B4C0] hover:text-white hover:bg-white/5'
                 }`}
               >
                 Criar conta
@@ -468,7 +490,10 @@ export function EntryPage() {
           )}
 
           {errorMsg && (
-            <div className="p-3 rounded bg-[#DC172B]/15 border border-[#DC172B]/50 flex items-start gap-2 text-xs text-white">
+            <div
+              role="alert"
+              className="p-3 rounded-md bg-[#DC172B]/15 border border-[#DC172B]/55 flex items-start gap-2 text-xs text-white"
+            >
               <AlertCircle className="w-4 h-4 text-[#EF3340] shrink-0 mt-0.5" />
               <span>{errorMsg}</span>
             </div>
@@ -478,11 +503,11 @@ export function EntryPage() {
             {mode === 'register' && !selectedProfile && (
               <>
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-[#A1A1AA]">
+                  <label className="block text-xs font-medium text-[#D4D4D8]">
                     Nome completo (coleta privada de cadastro)
                   </label>
                   <div className="relative">
-                    <User className="w-4 h-4 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2" />
+                    <User className="w-4 h-4 text-[#9292A0] absolute left-3 top-1/2 -translate-y-1/2" />
                     <input
                       type="text"
                       required
@@ -491,13 +516,13 @@ export function EntryPage() {
                       value={fullName}
                       onChange={(e) => setFullName(e.target.value)}
                       placeholder="Seu nome completo"
-                      className="w-full bg-[#0D0D10] border border-white/12 rounded-md pl-9 pr-3 py-2 text-sm text-white focus:border-[#DC172B] focus:outline-none"
+                      className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md pl-9 pr-3 py-2 text-sm text-white placeholder:text-[#9292A0] focus:border-[#DC172B] focus:outline-none"
                     />
                   </div>
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-[#A1A1AA]">
+                  <label className="block text-xs font-medium text-[#D4D4D8]">
                     Nick (apelido no jogo / organização)
                   </label>
                   <input
@@ -508,7 +533,7 @@ export function EntryPage() {
                     value={nick}
                     onChange={(e) => setNick(e.target.value)}
                     placeholder="Ex.: FuryPlayer"
-                    className="w-full bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm text-white focus:border-[#DC172B] focus:outline-none"
+                    className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 py-2 text-sm text-white placeholder:text-[#9292A0] focus:border-[#DC172B] focus:outline-none"
                   />
                 </div>
               </>
@@ -516,11 +541,11 @@ export function EntryPage() {
 
             {!selectedProfile && (
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-[#A1A1AA]">
+                <label className="block text-xs font-medium text-[#D4D4D8]">
                   Code (Tag Brawl Stars ou código da conta)
                 </label>
                 <div className="relative">
-                  <Hash className="w-4 h-4 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2" />
+                  <Hash className="w-4 h-4 text-[#9292A0] absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
                     type="text"
                     required
@@ -529,18 +554,18 @@ export function EntryPage() {
                     value={code}
                     onChange={(e) => setCode(e.target.value.toUpperCase())}
                     placeholder="#ABC1234"
-                    className="w-full bg-[#0D0D10] border border-white/12 rounded-md pl-9 pr-3 py-2 text-sm font-mono-tabular uppercase text-white focus:border-[#DC172B] focus:outline-none"
+                    className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md pl-9 pr-3 py-2 text-sm font-mono-tabular uppercase text-white placeholder:text-[#9292A0] focus:border-[#DC172B] focus:outline-none"
                   />
                 </div>
               </div>
             )}
 
             <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-[#A1A1AA]">
+              <label className="block text-xs font-medium text-[#D4D4D8]">
                 Senha
               </label>
               <div className="relative">
-                <Lock className="w-4 h-4 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2" />
+                <Lock className="w-4 h-4 text-[#9292A0] absolute left-3 top-1/2 -translate-y-1/2" />
                 <input
                   type="password"
                   required
@@ -549,7 +574,7 @@ export function EntryPage() {
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   placeholder="••••••••"
-                  className="w-full bg-[#0D0D10] border border-white/12 rounded-md pl-9 pr-3 py-2 text-sm text-white focus:border-[#DC172B] focus:outline-none"
+                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md pl-9 pr-3 py-2 text-sm text-white placeholder:text-[#9292A0] focus:border-[#DC172B] focus:outline-none"
                 />
               </div>
             </div>
@@ -557,7 +582,7 @@ export function EntryPage() {
             <button
               type="submit"
               disabled={submitting}
-              className="w-full py-2.5 bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 text-white text-sm font-semibold rounded-md transition-colors"
+              className="w-full min-h-[44px] py-2.5 bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 text-white text-sm font-semibold rounded-md transition-colors"
             >
               {submitting
                 ? 'Processando...'
@@ -567,7 +592,7 @@ export function EntryPage() {
             </button>
           </form>
 
-          <p className="text-[11px] text-[#71717A] leading-relaxed">
+          <p className="text-xs text-[#9292A0] leading-relaxed">
             {selectedProfile
               ? `Perfil selecionado: ${selectedProfile.nickname}. Informe apenas sua senha para autenticar neste perfil.`
               : mode === 'register'
@@ -594,17 +619,17 @@ export function EntryPage() {
                 Provisionar Primeiro Administrador
               </h3>
             </div>
-            <p className="text-xs text-[#A1A1AA] leading-relaxed">
+            <p className="text-xs text-[#B4B4C0] leading-relaxed">
               Esta ação valida a chave <code className="text-white">BOOTSTRAP_ADMIN_SECRET</code> diretamente no servidor e bloqueia novos bootstraps após criar o primeiro Administrador Principal.
             </p>
 
             {bootstrapError && (
-              <div className="p-2.5 bg-[#DC172B]/15 border border-[#DC172B]/50 rounded text-xs text-white">
+              <div className="p-2.5 bg-[#DC172B]/15 border border-[#DC172B]/55 rounded-md text-xs text-white">
                 {bootstrapError}
               </div>
             )}
             {bootstrapSuccess && (
-              <div className="p-2.5 bg-[#202027] border border-white/15 rounded text-xs text-white">
+              <div className="p-2.5 bg-[#202027] border border-emerald-500/45 rounded-md text-xs text-white">
                 {bootstrapSuccess}
               </div>
             )}
@@ -615,7 +640,7 @@ export function EntryPage() {
               value={bootstrapSecret}
               onChange={(e) => setBootstrapSecret(e.target.value)}
               placeholder="Chave BOOTSTRAP_ADMIN_SECRET"
-              className="w-full bg-[#0D0D10] border border-white/12 rounded px-3 py-2 text-sm text-white"
+              className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 py-2 text-sm text-white placeholder:text-[#9292A0]"
             />
             <input
               type="text"
@@ -624,7 +649,7 @@ export function EntryPage() {
               value={bootstrapName}
               onChange={(e) => setBootstrapName(e.target.value)}
               placeholder="Nome completo"
-              className="w-full bg-[#0D0D10] border border-white/12 rounded px-3 py-2 text-sm text-white"
+              className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 py-2 text-sm text-white placeholder:text-[#9292A0]"
             />
             <div className="grid grid-cols-2 gap-2">
               <input
@@ -634,7 +659,7 @@ export function EntryPage() {
                 value={bootstrapNick}
                 onChange={(e) => setBootstrapNick(e.target.value)}
                 placeholder="Nick"
-                className="bg-[#0D0D10] border border-white/12 rounded px-3 py-2 text-sm text-white"
+                className="min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 py-2 text-sm text-white placeholder:text-[#9292A0]"
               />
               <input
                 type="text"
@@ -643,7 +668,7 @@ export function EntryPage() {
                 value={bootstrapCode}
                 onChange={(e) => setBootstrapCode(e.target.value.toUpperCase())}
                 placeholder="Code (#NXF001)"
-                className="bg-[#0D0D10] border border-white/12 rounded px-3 py-2 text-sm font-mono-tabular uppercase text-white"
+                className="min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 py-2 text-sm font-mono-tabular uppercase text-white placeholder:text-[#9292A0]"
               />
             </div>
             <input
@@ -653,21 +678,21 @@ export function EntryPage() {
               value={bootstrapPassword}
               onChange={(e) => setBootstrapPassword(e.target.value)}
               placeholder="Senha forte (mínimo 8 caracteres)"
-              className="w-full bg-[#0D0D10] border border-white/12 rounded px-3 py-2 text-sm text-white"
+              className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 py-2 text-sm text-white placeholder:text-[#9292A0]"
             />
 
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
                 onClick={() => setShowBootstrapModal(false)}
-                className="px-4 py-2 bg-[#202027] text-xs font-medium text-white rounded"
+                className="px-4 min-h-[40px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-xs font-medium text-white rounded-md"
               >
                 Cancelar
               </button>
               <button
                 type="submit"
                 disabled={bootstrapLoading}
-                className="px-4 py-2 bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 text-xs font-semibold text-white rounded"
+                className="px-4 min-h-[40px] bg-[#DC172B] hover:bg-[#EF3340] disabled:opacity-50 text-xs font-semibold text-white rounded-md"
               >
                 {bootstrapLoading ? 'Provisionando...' : 'Confirmar e entrar'}
               </button>

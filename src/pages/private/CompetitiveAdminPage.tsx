@@ -3,7 +3,6 @@ import { Link, useSearchParams } from 'react-router-dom';
 import {
   AlertTriangle,
   Award,
-  BarChart3,
   CalendarClock,
   Check,
   CheckCircle2,
@@ -13,21 +12,21 @@ import {
   Eye,
   Lock,
   Plus,
-  Radar,
   RefreshCw,
   Search,
-  Swords,
   Trophy,
   X,
 } from 'lucide-react';
 import {
   addDoc,
   collection,
+  doc,
   onSnapshot,
   orderBy,
   query,
   serverTimestamp,
   Timestamp,
+  updateDoc,
 } from 'firebase/firestore';
 import { db } from '../../lib/firebase';
 import { apiFetch } from '../../lib/apiClient';
@@ -44,7 +43,12 @@ import {
   ErrorState,
   LoadingSkeleton,
 } from '../../components/common/StateViews';
-import { BrawlPipelinePanel } from '../../components/common/AdminUi';
+import {
+  AdminFeedbackBanner,
+  AdminPageHeader,
+  AdminTabs,
+  BrawlPipelinePanel,
+} from '../../components/common/AdminUi';
 import { ClubHubPanel } from '../../components/competitive/ClubHubPanel';
 import type {
   AdditionalTiebreakerPolicy,
@@ -633,6 +637,43 @@ export function CompetitiveAdminPage() {
     }
   };
 
+  const handleAdjustScore = async (
+    match: Match,
+    side: 'teamA' | 'teamB',
+    delta: -1 | 1
+  ) => {
+    setActionBusy(true);
+    setErrorMsg('');
+    setFeedback('');
+    const currentA = match.nxfScore ?? 0;
+    const currentB = match.opponentScore ?? 0;
+    const nextA = side === 'teamA' ? Math.max(0, currentA + delta) : currentA;
+    const nextB = side === 'teamB' ? Math.max(0, currentB + delta) : currentB;
+    try {
+      const res = await apiFetch<{
+        ok: boolean;
+        teamAScore: number;
+        teamBScore: number;
+      }>(`/api/matches/${match.id}/result`, {
+        method: 'POST',
+        body: {
+          teamAScore: nextA,
+          teamBScore: nextB,
+          finalize: false,
+        },
+      });
+      setFeedback(
+        `Placar corrigido para ${match.teamAName || match.teamName} ${res.teamAScore} × ${
+          res.teamBScore
+        } ${match.teamBName || match.opponentName}.`
+      );
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Falha ao corrigir placar.');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
   const handleFinalizeMatch = async (match: Match) => {
     setActionBusy(true);
     setErrorMsg('');
@@ -649,6 +690,28 @@ export function CompetitiveAdminPage() {
       setFeedback('Série encerrada e confirmada no servidor.');
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Não foi possível encerrar a série.');
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleCancelStandaloneMatch = async (match: Match) => {
+    setActionBusy(true);
+    setErrorMsg('');
+    setFeedback('');
+    try {
+      await updateDoc(doc(db, 'matches', match.id), {
+        status: 'cancelled',
+        updatedAt: serverTimestamp(),
+      });
+      setFeedback(
+        `Partida ${match.teamAName || match.teamName} × ${
+          match.teamBName || match.opponentName
+        } cancelada.`
+      );
+    } catch (err) {
+      console.error('Erro ao cancelar partida:', err);
+      setErrorMsg('Não foi possível cancelar esta partida. Verifique suas permissões.');
     } finally {
       setActionBusy(false);
     }
@@ -828,83 +891,42 @@ export function CompetitiveAdminPage() {
 
   return (
     <div className="space-y-6">
-      {/* Cabeçalho & Navegação em 4 Abas */}
-      <div className="border-b border-white/8 pb-4 space-y-4">
-        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
-          <div className="space-y-1">
-            <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#71717A]">
-              Operação
-            </p>
-            <h1 className="font-display text-3xl sm:text-4xl font-bold text-white leading-tight">
-              Central Competitiva
-            </h1>
-            <p className="text-sm text-[#A1A1AA]">
-              Gestão de campeonatos, registro de partidas, fila de validação de resultados e inteligência Brawl Stars.
-            </p>
-          </div>
+      <AdminPageHeader
+        groupLabel="Operação"
+        title="Central Competitiva"
+        description="Gestão de campeonatos, registro de partidas, fila de validação de resultados e inteligência Brawl Stars."
+        actions={
           <Link
             to="/painel/treinos"
-            className="self-start sm:self-auto inline-flex items-center gap-2 px-3.5 min-h-[40px] rounded-md bg-[#15151A] hover:bg-[#202027] border border-white/10 text-xs font-semibold text-[#E4E4E7] whitespace-nowrap shrink-0"
+            className="inline-flex items-center gap-2 px-3.5 min-h-[44px] sm:min-h-[40px] rounded-md bg-[#15151A] hover:bg-[#202027] border border-white/10 text-xs font-semibold text-[#E4E4E7] whitespace-nowrap shrink-0"
           >
             <CalendarClock className="w-3.5 h-3.5 text-[#EF3340]" />
             Agenda de treinos
           </Link>
-        </div>
+        }
+      />
 
-        <div
-          role="tablist"
-          aria-label="Seções da Central Competitiva"
-          className="flex flex-wrap gap-2"
-        >
-          {(
-            [
-              { id: 'tournaments', label: 'Campeonatos', icon: Trophy },
-              { id: 'matches', label: 'Partidas', icon: Swords },
-              {
-                id: 'validation',
-                label:
-                  trackerQueryState.status === 'ready' &&
-                  trackerQueryState.data.pendingCandidates.length > 0
-                    ? `Resultados a validar (${trackerQueryState.data.pendingCandidates.length})`
-                    : 'Resultados a validar',
-                icon: Radar,
-              },
-              { id: 'intelligence', label: 'Inteligência Brawl', icon: BarChart3 },
-            ] as const
-          ).map((tab) => {
-            const Icon = tab.icon;
-            const isActive = activeTab === tab.id;
-            return (
-              <button
-                key={tab.id}
-                type="button"
-                role="tab"
-                aria-selected={isActive}
-                onClick={() => setActiveTab(tab.id)}
-                className={`inline-flex items-center gap-2 px-4 min-h-[42px] text-xs font-semibold rounded-md border transition-colors whitespace-nowrap ${
-                  isActive
-                    ? 'bg-[#DC172B] border-[#DC172B] text-white'
-                    : 'bg-[#15151A] border-white/10 text-[#A1A1AA] hover:text-white hover:bg-[#202027]'
-                }`}
-              >
-                <Icon className="w-3.5 h-3.5" />
-                <span>{tab.label}</span>
-              </button>
-            );
-          })}
-        </div>
-      </div>
+      <AdminTabs
+        ariaLabel="Seções da Central Competitiva"
+        activeTab={activeTab}
+        onChange={(id) => setActiveTab(id)}
+        tabs={[
+          { id: 'tournaments', label: 'Campeonatos', count: tournaments.length },
+          { id: 'matches', label: 'Partidas', count: matches.length },
+          {
+            id: 'validation',
+            label: 'Resultados a validar',
+            count:
+              trackerQueryState.status === 'ready'
+                ? trackerQueryState.data.pendingCandidates.length
+                : null,
+          },
+          { id: 'intelligence', label: 'Inteligência Brawl' },
+        ]}
+      />
 
-      {feedback && (
-        <div className="p-3.5 bg-[#15151A] border border-white/15 rounded-md text-xs text-white">
-          {feedback}
-        </div>
-      )}
-      {errorMsg && (
-        <div className="p-3.5 bg-[#DC172B]/15 border border-[#DC172B]/50 rounded-md text-xs text-white">
-          {errorMsg}
-        </div>
-      )}
+      <AdminFeedbackBanner tone="success" message={feedback} onDismiss={() => setFeedback('')} />
+      <AdminFeedbackBanner tone="error" message={errorMsg} onDismiss={() => setErrorMsg('')} />
 
       {/* ===================================================================== */}
       {/* ABA 1: CAMPEONATOS                                                    */}
@@ -1967,7 +1989,8 @@ export function CompetitiveAdminPage() {
                           )}
                           {capabilities.canManageCompetitive &&
                           !m.locked &&
-                          m.status !== 'completed' ? (
+                          m.status !== 'completed' &&
+                          m.status !== 'cancelled' ? (
                             <>
                               <button
                                 type="button"
@@ -1977,6 +2000,17 @@ export function CompetitiveAdminPage() {
                               >
                                 +1 {m.teamAName || m.teamName}
                               </button>
+                              {(m.nxfScore ?? 0) > 0 && (
+                                <button
+                                  type="button"
+                                  disabled={actionBusy}
+                                  title={`Corrigir -1 ponto de ${m.teamAName || m.teamName}`}
+                                  onClick={() => void handleAdjustScore(m, 'teamA', -1)}
+                                  className="px-2.5 min-h-[38px] bg-[#0D0D10] hover:bg-[#202027] border border-white/10 rounded-md text-xs font-mono-tabular text-[#B4B4C0] hover:text-white"
+                                >
+                                  -1 A
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 disabled={actionBusy}
@@ -1985,6 +2019,17 @@ export function CompetitiveAdminPage() {
                               >
                                 +1 {m.teamBName || m.opponentName}
                               </button>
+                              {(m.opponentScore ?? 0) > 0 && (
+                                <button
+                                  type="button"
+                                  disabled={actionBusy}
+                                  title={`Corrigir -1 ponto de ${m.teamBName || m.opponentName}`}
+                                  onClick={() => void handleAdjustScore(m, 'teamB', -1)}
+                                  className="px-2.5 min-h-[38px] bg-[#0D0D10] hover:bg-[#202027] border border-white/10 rounded-md text-xs font-mono-tabular text-[#B4B4C0] hover:text-white"
+                                >
+                                  -1 B
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 disabled={actionBusy}
@@ -1993,6 +2038,17 @@ export function CompetitiveAdminPage() {
                               >
                                 Encerrar
                               </button>
+                              {m.status === 'scheduled' &&
+                                (!m.tournamentId || m.stage === 'standalone') && (
+                                  <button
+                                    type="button"
+                                    disabled={actionBusy}
+                                    onClick={() => void handleCancelStandaloneMatch(m)}
+                                    className="px-3 min-h-[38px] bg-[#0D0D10] hover:bg-[#DC172B]/20 border border-white/10 hover:border-[#DC172B]/40 rounded-md text-xs font-semibold text-[#B4B4C0] hover:text-white"
+                                  >
+                                    Cancelar
+                                  </button>
+                                )}
                             </>
                           ) : null}
                         </div>

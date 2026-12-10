@@ -2,10 +2,12 @@ import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
-import { createApiRouter } from './server/routes.ts';
-import { startBrawlStarsScheduler } from './server/brawlStarsService.ts';
-import { startMatchTrackerScheduler } from './server/matchTrackerService.ts';
-import { startNewsScheduler } from './server/newsSchedulerService.ts';
+
+const DISCONTINUED_RESPONSE = {
+  ok: false,
+  discontinued: true,
+  error: 'Projeto descontinuado. Esta API foi desativada permanentemente.',
+};
 
 function buildAllowedOrigins(): Set<string> {
   const origins = new Set<string>();
@@ -39,7 +41,6 @@ export function createApp() {
 
   app.set('trust proxy', 1);
 
-  // Security headers + controlled CORS for Render Static Site -> Render Starter API
   app.use((req: Request, res: Response, next: NextFunction) => {
     const origin = req.headers.origin?.replace(/\/+$/, '');
     if (origin && allowedOrigins.has(origin)) {
@@ -60,12 +61,8 @@ export function createApp() {
     next();
   });
 
-  app.use(express.json({ limit: '2mb' }));
-
-  app.use('/api', createApiRouter());
-
   app.use('/api', (_req: Request, res: Response) => {
-    res.status(404).json({ ok: false, error: 'Endpoint da API não encontrado.' });
+    res.status(410).json(DISCONTINUED_RESPONSE);
   });
 
   return app;
@@ -92,22 +89,16 @@ async function startServer() {
         res.sendFile(indexHtml);
       });
     } else {
-      app.get('/', (_req: Request, res: Response) => {
-        res.json({
-          ok: true,
-          service: 'nxf-esports-api',
-          mode: 'render-starter-backend',
-        });
+      app.get('*', (_req: Request, res: Response) => {
+        res.status(410).json(DISCONTINUED_RESPONSE);
       });
     }
   }
 
-  startBrawlStarsScheduler();
-  startMatchTrackerScheduler();
-  startNewsScheduler();
-
   app.listen(port, '0.0.0.0', () => {
-    console.log(`[NXF Backend] Servidor escutando na porta ${port} (${isProd ? 'produção' : 'desenvolvimento'}).`);
+    console.log(
+      `[NXF Backend] Projeto descontinuado — servidor de aviso ativo na porta ${port} (${isProd ? 'produção' : 'desenvolvimento'}).`
+    );
   });
 }
 

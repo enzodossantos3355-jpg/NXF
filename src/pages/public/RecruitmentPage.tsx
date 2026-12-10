@@ -18,7 +18,7 @@ import {
   type StructuredRecruitmentInput,
   type TagVerificationStatus,
 } from '../../lib/recruitmentHelpers';
-import { EmptyState, LoadingSkeleton } from '../../components/common/StateViews';
+import { EmptyState, ErrorState, LoadingSkeleton } from '../../components/common/StateViews';
 import type { Application, Vacancy } from '../../types/nxf';
 
 const STAGE_LABELS: Record<Application['stage'], string> = {
@@ -43,6 +43,8 @@ export function RecruitmentPage() {
   const [vacancies, setVacancies] = useState<Vacancy[]>([]);
   const [myApplications, setMyApplications] = useState<Record<string, Application>>({});
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [reloadKey, setReloadKey] = useState(0);
 
   const [activeVacancy, setActiveVacancy] = useState<Vacancy | null>(null);
   const [formValues, setFormValues] = useState<StructuredRecruitmentInput>(EMPTY_FORM);
@@ -51,6 +53,8 @@ export function RecruitmentPage() {
   const [feedback, setFeedback] = useState('');
 
   useEffect(() => {
+    setLoading(true);
+    setError('');
     const unsub = onSnapshot(
       query(
         collection(db, 'vacancies'),
@@ -63,10 +67,13 @@ export function RecruitmentPage() {
         );
         setLoading(false);
       },
-      () => setLoading(false)
+      (err) => {
+        setError(err.message || 'Não foi possível carregar as vagas abertas.');
+        setLoading(false);
+      }
     );
     return () => unsub();
-  }, []);
+  }, [reloadKey]);
 
   useEffect(() => {
     if (!firebaseUser) {
@@ -92,13 +99,25 @@ export function RecruitmentPage() {
     return () => unsub();
   }, [firebaseUser]);
 
+  useEffect(() => {
+    if (!activeVacancy) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !submitting) setActiveVacancy(null);
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeVacancy, submitting]);
+
   const openApplicationModal = (vacancy: Vacancy) => {
     setActiveVacancy(vacancy);
     setFormError('');
     setFeedback('');
     setFormValues({
       nick: userDoc?.displayName || firebaseUser?.displayName || '',
-      email: firebaseUser?.email && !firebaseUser.email.endsWith('@nxf.local') ? firebaseUser.email : '',
+      email:
+        firebaseUser?.email && !firebaseUser.email.endsWith('@nxf.local')
+          ? firebaseUser.email
+          : '',
       brawlTag: userDoc?.brawlTag || '',
       competitiveExperience: '',
       trainingAvailability: '',
@@ -160,12 +179,14 @@ export function RecruitmentPage() {
 
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-10 space-y-8">
-      <div className="border-b border-white/8 pb-5 space-y-1.5">
+      <div className="border-b border-white/10 pb-5 space-y-2">
         <p className="text-xs font-semibold text-[#EF3340] uppercase tracking-wider">
           Seletiva NXF eSports
         </p>
-        <h1 className="font-display text-4xl font-bold text-white">Recrutamento</h1>
-        <p className="text-sm text-[#A1A1AA] max-w-2xl">
+        <h1 className="font-display text-4xl sm:text-5xl font-bold text-white leading-tight">
+          Recrutamento
+        </h1>
+        <p className="text-sm text-[#B4B4C0] max-w-2xl leading-relaxed">
           Vagas abertas por divisão. Seu e-mail e suas respostas são privados e visíveis apenas para você e para a comissão autorizada de recrutamento.
         </p>
       </div>
@@ -182,6 +203,12 @@ export function RecruitmentPage() {
 
       {loading ? (
         <LoadingSkeleton rows={3} />
+      ) : error ? (
+        <ErrorState
+          title="Falha ao carregar vagas"
+          description={error}
+          onRetry={() => setReloadKey((k) => k + 1)}
+        />
       ) : vacancies.length === 0 ? (
         <EmptyState
           title="Nenhuma vaga aberta no momento"
@@ -194,28 +221,33 @@ export function RecruitmentPage() {
             return (
               <div
                 key={v.id}
-                className="bg-[#15151A] border border-white/8 rounded-lg p-6 flex flex-col justify-between gap-4"
+                className="bg-[#15151A] border border-white/10 hover:border-white/20 rounded-lg p-6 flex flex-col justify-between gap-5 transition-colors"
               >
-                <div className="space-y-2">
-                  <p className="text-xs text-[#EF3340] font-medium">
+                <div className="space-y-2.5">
+                  <p className="text-xs text-[#EF3340] font-semibold">
                     {v.teamName} · {v.roleTarget}
-                    {v.deadline ? ` · Prazo: ${formatFirestoreDate(v.deadline)}` : ''}
+                    {v.deadline ? (
+                      <span className="text-[#9292A0] font-mono-tabular font-normal">
+                        {' '}
+                        · Prazo: {formatFirestoreDate(v.deadline)}
+                      </span>
+                    ) : null}
                   </p>
-                  <h2 className="text-xl font-bold text-white">{v.title}</h2>
+                  <h2 className="text-xl font-bold text-white leading-snug">{v.title}</h2>
                   {v.requirements && (
-                    <p className="text-sm text-[#A1A1AA] whitespace-pre-line leading-relaxed">
+                    <p className="text-sm text-[#B4B4C0] whitespace-pre-line leading-relaxed">
                       {v.requirements}
                     </p>
                   )}
                 </div>
 
                 {existingApp ? (
-                  <div className="pt-3 border-t border-white/8 flex items-center justify-between text-xs">
+                  <div className="pt-3.5 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs">
                     <span className="inline-flex items-center gap-1.5 text-white font-semibold">
-                      <CheckCircle2 className="w-4 h-4 text-[#EF3340]" />
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400" />
                       Inscrição enviada
                     </span>
-                    <span className="text-[#A1A1AA]">
+                    <span className="text-[#B4B4C0]">
                       Etapa atual:{' '}
                       <strong className="text-white">{STAGE_LABELS[existingApp.stage]}</strong>
                     </span>
@@ -224,7 +256,7 @@ export function RecruitmentPage() {
                   <button
                     type="button"
                     onClick={() => openApplicationModal(v)}
-                    className="inline-flex items-center justify-center gap-2 px-4 min-h-[44px] sm:min-h-[40px] bg-[#DC172B] hover:bg-[#EF3340] text-white text-xs font-semibold rounded-md transition-colors"
+                    className="inline-flex items-center justify-center gap-2 px-4 min-h-[44px] bg-[#DC172B] hover:bg-[#EF3340] text-white text-xs font-semibold rounded-md transition-colors"
                   >
                     <Send className="w-3.5 h-3.5" />
                     Inscrever-se nesta vaga
@@ -232,7 +264,7 @@ export function RecruitmentPage() {
                 ) : (
                   <Link
                     to="/entrar"
-                    className="inline-flex items-center justify-center px-4 min-h-[44px] sm:min-h-[40px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-white text-xs font-semibold rounded-md transition-colors"
+                    className="inline-flex items-center justify-center px-4 min-h-[44px] bg-[#202027] hover:bg-[#2B2B35] border border-white/12 text-white text-xs font-semibold rounded-md transition-colors"
                   >
                     Entre ou crie uma conta básica para se inscrever
                   </Link>
@@ -253,14 +285,14 @@ export function RecruitmentPage() {
         >
           <form
             onSubmit={handleApply}
-            className="w-full max-w-xl bg-[#15151A] border border-white/12 rounded-lg p-5 sm:p-6 space-y-4 my-auto"
+            className="w-full max-w-xl bg-[#15151A] border border-white/14 rounded-lg p-5 sm:p-6 space-y-4 my-auto"
           >
-            <div className="flex items-start justify-between gap-3 border-b border-white/8 pb-3">
+            <div className="flex items-start justify-between gap-3 border-b border-white/10 pb-3.5">
               <div>
-                <p className="text-xs text-[#EF3340] font-medium">
+                <p className="text-xs text-[#EF3340] font-semibold">
                   {activeVacancy.teamName} · {activeVacancy.roleTarget}
                 </p>
-                <h2 id="apply-modal-title" className="text-xl font-bold text-white">
+                <h2 id="apply-modal-title" className="text-xl font-bold text-white mt-0.5">
                   {activeVacancy.title}
                 </h2>
               </div>
@@ -268,7 +300,7 @@ export function RecruitmentPage() {
                 type="button"
                 onClick={() => setActiveVacancy(null)}
                 aria-label="Fechar formulário de candidatura"
-                className="p-1.5 text-[#A1A1AA] hover:text-white"
+                className="p-2 text-[#B4B4C0] hover:text-white rounded-md hover:bg-white/5"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -305,7 +337,7 @@ export function RecruitmentPage() {
                       onChange={(e) =>
                         setFormValues((prev) => ({ ...prev, [field.key]: e.target.value }))
                       }
-                      className="w-full bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm text-white placeholder:text-[#71717A] focus:border-[#DC172B] focus:outline-none"
+                      className="w-full bg-[#0D0D10] border border-white/14 rounded-md px-3 py-2 text-sm text-white placeholder:text-[#9292A0] focus:border-[#DC172B] focus:outline-none"
                     />
                   ) : (
                     <input
@@ -324,13 +356,13 @@ export function RecruitmentPage() {
                               : e.target.value,
                         }))
                       }
-                      className={`w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm text-white placeholder:text-[#71717A] focus:border-[#DC172B] focus:outline-none ${
+                      className={`w-full min-h-[44px] bg-[#0D0D10] border border-white/14 rounded-md px-3 py-2 text-sm text-white placeholder:text-[#9292A0] focus:border-[#DC172B] focus:outline-none ${
                         field.key === 'brawlTag' ? 'font-mono-tabular uppercase' : ''
                       }`}
                     />
                   )}
                   {field.key === 'brawlTag' && (
-                    <p className="text-[11px] text-[#71717A]">
+                    <p className="text-xs text-[#9292A0]">
                       Obrigatória no formato # seguido de letras e números (ex.: #2PP ou #ABC1234).
                     </p>
                   )}
@@ -338,11 +370,11 @@ export function RecruitmentPage() {
               ))}
             </div>
 
-            <div className="flex items-center justify-end gap-2.5 pt-2 border-t border-white/8">
+            <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-white/10">
               <button
                 type="button"
                 onClick={() => setActiveVacancy(null)}
-                className="px-4 min-h-[42px] bg-[#202027] hover:bg-[#2B2B35] text-xs font-medium text-white rounded-md"
+                className="px-4 min-h-[42px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-xs font-medium text-white rounded-md"
               >
                 Cancelar
               </button>

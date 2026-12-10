@@ -53,7 +53,7 @@ function formatOutcomeLabel(outcome: 'victory' | 'defeat' | 'draw' | 'unknown'):
   if (outcome === 'victory') return { label: 'Vitória', colorClass: 'text-emerald-400' };
   if (outcome === 'defeat') return { label: 'Derrota', colorClass: 'text-[#EF3340]' };
   if (outcome === 'draw') return { label: 'Empate', colorClass: 'text-amber-300' };
-  return { label: 'Indefinido', colorClass: 'text-[#71717A]' };
+  return { label: 'Indefinido', colorClass: 'text-[#9292A0]' };
 }
 
 export interface ClubHubPanelProps {
@@ -162,18 +162,18 @@ export function ClubHubPanel({
       <section className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-4">
         <div className="flex flex-col md:flex-row md:items-start justify-between gap-4 border-b border-white/8 pb-4">
           <div className="space-y-1 min-w-0">
-            <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#71717A]">
+            <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-[#9292A0]">
               Central do Clube NXF · Inteligência Competitiva
             </p>
             <h2 className="font-display text-2xl font-bold text-white">
               Elenco, Agenda, Preparação e Resultados
             </h2>
-            <p className="text-xs text-[#A1A1AA] max-w-3xl leading-relaxed">
+            <p className="text-xs text-[#B4B4C0] max-w-3xl leading-relaxed">
               Visão integrada do clube conectando treinos, partidas oficiais, desempenho por período, modo e mapa, e telemetria oficial da Supercell.
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <div className="text-right text-[11px] text-[#71717A] mr-1">
+            <div className="text-right text-[11px] text-[#9292A0] mr-1">
               <p>Última atualização confirmada</p>
               <p className="font-mono-tabular text-[#E4E4E7]">
                 {formatDateTimePt(hub.lastUpdatedAt)}
@@ -219,10 +219,10 @@ export function ClubHubPanel({
                   Sincronização Supercell não operacional
                   {syncStatus.lastHttpStatus ? ` (HTTP ${syncStatus.lastHttpStatus})` : ''} — exibindo os últimos dados confirmados no banco.
                 </p>
-                <p className="text-[#A1A1AA] leading-relaxed">
+                <p className="text-[#B4B4C0] leading-relaxed">
                   {syncStatus.lastError || syncStatus.nextAction}
                 </p>
-                <p className="text-[11px] font-mono-tabular text-[#71717A]">
+                <p className="text-[11px] font-mono-tabular text-[#9292A0]">
                   Último sucesso confirmado: {formatDateTimePt(syncStatus.lastSuccessAt)} · Última tentativa: {formatDateTimePt(syncStatus.lastRunAt)}
                 </p>
               </div>
@@ -242,7 +242,7 @@ export function ClubHubPanel({
           {/* Próximo treino */}
           <div className="bg-[#0D0D10] border border-white/8 rounded-md p-4 flex flex-col justify-between gap-3">
             <div className="space-y-1">
-              <p className="text-[11px] uppercase tracking-wider text-[#71717A] flex items-center gap-1.5">
+              <p className="text-[11px] uppercase tracking-wider text-[#9292A0] flex items-center gap-1.5">
                 <CalendarClock className="w-3.5 h-3.5 text-[#EF3340]" />
                 Próximo treino
               </p>
@@ -251,18 +251,18 @@ export function ClubHubPanel({
                   <p className="text-sm font-bold text-white truncate">
                     {overview.nextTraining.title}
                   </p>
-                  <p className="text-xs text-[#A1A1AA]">
+                  <p className="text-xs text-[#B4B4C0]">
                     {overview.nextTraining.teamName}
                     {overview.nextTraining.durationMinutes
                       ? ` · ${overview.nextTraining.durationMinutes} min`
                       : ''}
                   </p>
-                  <p className="text-[11px] font-mono-tabular text-[#71717A]">
+                  <p className="text-[11px] font-mono-tabular text-[#9292A0]">
                     {formatDateTimePt(overview.nextTraining.scheduledAtIso)}
                   </p>
                 </>
               ) : (
-                <p className="text-xs text-[#71717A]">Nenhuma sessão futura agendada.</p>
+                <p className="text-xs text-[#9292A0]">Nenhuma sessão futura agendada.</p>
               )}
             </div>
             {overview.nextTraining ? (
@@ -291,7 +291,7 @@ export function ClubHubPanel({
           {/* Próxima partida */}
           <div className="bg-[#0D0D10] border border-white/8 rounded-md p-4 flex flex-col justify-between gap-3">
             <div className="space-y-1">
-              <p className="text-[11px] uppercase tracking-wider text-[#71717A] flex items-center gap-1.5">
+              <p className="text-[11px] uppercase tracking-wider text-[#9292A0] flex items-center gap-1.5">
                 <Swords className="w-3.5 h-3.5 text-[#EF3340]" />
                 Próxima partida
               </p>
@@ -300,17 +300,17 @@ export function ClubHubPanel({
                   <p className="text-sm font-bold text-white truncate">
                     {overview.nextMatch.teamAName} × {overview.nextMatch.teamBName}
                   </p>
-                  <p className="text-xs text-[#A1A1AA] truncate">
+                  <p className="text-xs text-[#B4B4C0] truncate">
                     {overview.nextMatch.tournamentName} · {overview.nextMatch.format}
                   </p>
-                  <p className="text-[11px] font-mono-tabular text-[#71717A]">
+                  <p className="text-[11px] font-mono-tabular text-[#9292A0]">
                     {overview.nextMatch.status === 'live_manual'
                       ? `Em andamento (${overview.nextMatch.nxfScore}:${overview.nextMatch.opponentScore})`
                       : formatDateTimePt(overview.nextMatch.scheduledAtIso)}
                   </p>
                 </>
               ) : (
-                <p className="text-xs text-[#71717A]">Nenhuma partida agendada no momento.</p>
+                <p className="text-xs text-[#9292A0]">Nenhuma partida agendada no momento.</p>
               )}
             </div>
             {overview.nextMatch ? (
@@ -335,7 +335,7 @@ export function ClubHubPanel({
             ) : (
               <Link
                 to="/painel/competitivo?tab=matches"
-                className="inline-flex items-center gap-1 text-xs font-semibold text-[#A1A1AA] hover:text-white"
+                className="inline-flex items-center gap-1 text-xs font-semibold text-[#B4B4C0] hover:text-white"
               >
                 Ver partidas
                 <ArrowRight className="w-3.5 h-3.5" />
@@ -346,14 +346,14 @@ export function ClubHubPanel({
           {/* Fila de validação */}
           <div className="bg-[#0D0D10] border border-white/8 rounded-md p-4 flex flex-col justify-between gap-3">
             <div className="space-y-1">
-              <p className="text-[11px] uppercase tracking-wider text-[#71717A] flex items-center gap-1.5">
+              <p className="text-[11px] uppercase tracking-wider text-[#9292A0] flex items-center gap-1.5">
                 <Radar className="w-3.5 h-3.5 text-[#EF3340]" />
                 Validação manual
               </p>
               <p className="font-mono-tabular text-2xl font-bold text-white">
                 {overview.pendingValidationTotal}
               </p>
-              <p className="text-xs text-[#A1A1AA]">
+              <p className="text-xs text-[#B4B4C0]">
                 {overview.pendingValidationTotal > 0
                   ? 'Correspondência(s) aguardando revisão antes da publicação oficial.'
                   : 'Nenhuma pendência na fila de revisão manual.'}
@@ -382,7 +382,7 @@ export function ClubHubPanel({
           {/* Estado da sincronização Supercell */}
           <div className="bg-[#0D0D10] border border-white/8 rounded-md p-4 flex flex-col justify-between gap-3">
             <div className="space-y-1">
-              <p className="text-[11px] uppercase tracking-wider text-[#71717A] flex items-center gap-1.5">
+              <p className="text-[11px] uppercase tracking-wider text-[#9292A0] flex items-center gap-1.5">
                 {syncStatus.isOperational ? (
                   <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
                 ) : (
@@ -397,13 +397,13 @@ export function ClubHubPanel({
               >
                 {syncStatus.isOperational ? 'Operacional (HTTP 200)' : 'Atenção / Degradada'}
               </p>
-              <p className="text-[11px] font-mono-tabular text-[#A1A1AA]">
+              <p className="text-[11px] font-mono-tabular text-[#B4B4C0]">
                 Último sucesso: {formatDateTimePt(syncStatus.lastSuccessAt)}
               </p>
             </div>
             <Link
               to="/painel/system?tab=integrations"
-              className="inline-flex items-center gap-1 text-xs font-semibold text-[#A1A1AA] hover:text-white"
+              className="inline-flex items-center gap-1 text-xs font-semibold text-[#B4B4C0] hover:text-white"
             >
               Diagnóstico da API
               <ArrowRight className="w-3.5 h-3.5" />
@@ -420,7 +420,7 @@ export function ClubHubPanel({
               <Users className="w-4 h-4 text-[#EF3340]" />
               Equipes, Elenco e Desempenho
             </h3>
-            <p className="text-xs text-[#A1A1AA]">
+            <p className="text-xs text-[#B4B4C0]">
               Selecione uma divisão para consultar o elenco, abrir o perfil de cada jogador e filtrar o desempenho real por período, modo e mapa.
             </p>
           </div>
@@ -455,11 +455,11 @@ export function ClubHubPanel({
                     className={`px-3.5 min-h-[40px] rounded-md border text-xs font-semibold transition-colors ${
                       active
                         ? 'bg-[#202027] border-[#DC172B] text-white'
-                        : 'bg-[#0D0D10] border-white/8 text-[#A1A1AA] hover:text-white'
+                        : 'bg-[#0D0D10] border-white/8 text-[#B4B4C0] hover:text-white'
                     }`}
                   >
                     <span>{tm.name}</span>
-                    <span className="ml-2 font-mono-tabular text-[11px] text-[#71717A]">
+                    <span className="ml-2 font-mono-tabular text-[11px] text-[#9292A0]">
                       {tm.rosterCount} m · {tm.analyzedBattles} bat.
                     </span>
                   </button>
@@ -470,7 +470,7 @@ export function ClubHubPanel({
             {/* Barra de filtros: Período, Modo e Mapa */}
             <div className="bg-[#0D0D10] border border-white/8 rounded-md p-3.5 flex flex-col md:flex-row md:items-center justify-between gap-3">
               <div className="flex flex-wrap items-center gap-1.5">
-                <span className="text-[11px] text-[#71717A] inline-flex items-center gap-1 mr-1">
+                <span className="text-[11px] text-[#9292A0] inline-flex items-center gap-1 mr-1">
                   <Filter className="w-3.5 h-3.5" /> Período:
                 </span>
                 {PERIOD_OPTIONS.map((opt) => (
@@ -481,7 +481,7 @@ export function ClubHubPanel({
                     className={`px-2.5 min-h-[34px] rounded text-xs font-medium transition-colors ${
                       period === opt.id
                         ? 'bg-[#DC172B] text-white'
-                        : 'bg-[#15151A] text-[#A1A1AA] hover:text-white border border-white/8'
+                        : 'bg-[#15151A] text-[#B4B4C0] hover:text-white border border-white/8'
                     }`}
                   >
                     {opt.label}
@@ -527,35 +527,35 @@ export function ClubHubPanel({
                 {/* Resumo quantitativo da equipe selecionada */}
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
                   <div className="bg-[#0D0D10] border border-white/8 rounded-md p-3.5">
-                    <p className="text-[11px] text-[#71717A]">Partidas analisadas</p>
+                    <p className="text-[11px] text-[#9292A0]">Partidas analisadas</p>
                     <p className="font-mono-tabular text-xl font-bold text-white mt-0.5">
                       {selectedTeam.analyzedBattles}
                     </p>
-                    <p className="text-[11px] text-[#A1A1AA]">
+                    <p className="text-[11px] text-[#B4B4C0]">
                       {selectedTeam.squadBattles} em squad (2+ membros)
                     </p>
                   </div>
                   <div className="bg-[#0D0D10] border border-white/8 rounded-md p-3.5">
-                    <p className="text-[11px] text-[#71717A]">Aproveitamento (Win Rate)</p>
+                    <p className="text-[11px] text-[#9292A0]">Aproveitamento (Win Rate)</p>
                     <p className="font-mono-tabular text-xl font-bold text-white mt-0.5">
                       {selectedTeam.analyzedBattles > 0 ? `${selectedTeam.winRate}%` : '—'}
                     </p>
-                    <p className="text-[11px] font-mono-tabular text-[#A1A1AA]">
+                    <p className="text-[11px] font-mono-tabular text-[#B4B4C0]">
                       {selectedTeam.wins}V · {selectedTeam.losses}D
                       {selectedTeam.draws > 0 ? ` · ${selectedTeam.draws}E` : ''}
                     </p>
                   </div>
                   <div className="bg-[#0D0D10] border border-white/8 rounded-md p-3.5">
-                    <p className="text-[11px] text-[#71717A]">Elenco ativo</p>
+                    <p className="text-[11px] text-[#9292A0]">Elenco ativo</p>
                     <p className="font-mono-tabular text-xl font-bold text-white mt-0.5">
                       {selectedTeam.roster.length}
                     </p>
-                    <p className="text-[11px] text-[#A1A1AA]">
+                    <p className="text-[11px] text-[#B4B4C0]">
                       {selectedTeam.isPublic ? 'Visível no portal público' : 'Equipe interna'}
                     </p>
                   </div>
                   <div className="bg-[#0D0D10] border border-white/8 rounded-md p-3.5">
-                    <p className="text-[11px] text-[#71717A]">Prontidão para preparo</p>
+                    <p className="text-[11px] text-[#9292A0]">Prontidão para preparo</p>
                     <p
                       className={`text-sm font-bold mt-1 ${
                         selectedTeam.sufficientData ? 'text-emerald-400' : 'text-amber-300'
@@ -563,7 +563,7 @@ export function ClubHubPanel({
                     >
                       {selectedTeam.sufficientData ? 'Dados suficientes' : 'Histórico insuficiente'}
                     </p>
-                    <p className="text-[11px] font-mono-tabular text-[#A1A1AA]">
+                    <p className="text-[11px] font-mono-tabular text-[#B4B4C0]">
                       Mínimo recomendado: {selectedTeam.minRecommendedBattles} partidas
                     </p>
                   </div>
@@ -577,7 +577,7 @@ export function ClubHubPanel({
                     </h4>
                     <Link
                       to={`/painel/organizacao?tab=teams&team=${encodeURIComponent(selectedTeam.id)}`}
-                      className="text-xs font-semibold text-[#A1A1AA] hover:text-white inline-flex items-center gap-1"
+                      className="text-xs font-semibold text-[#B4B4C0] hover:text-white inline-flex items-center gap-1"
                     >
                       Gerenciar elenco
                       <ArrowRight className="w-3.5 h-3.5" />
@@ -585,7 +585,7 @@ export function ClubHubPanel({
                   </div>
 
                   {selectedTeam.roster.length === 0 ? (
-                    <div className="bg-[#0D0D10] border border-white/8 rounded-md p-4 text-xs text-[#A1A1AA]">
+                    <div className="bg-[#0D0D10] border border-white/8 rounded-md p-4 text-xs text-[#B4B4C0]">
                       Nenhum integrante vinculado a esta equipe. Vincule jogadores em Equipes e Elencos.
                     </div>
                   ) : (
@@ -615,16 +615,16 @@ export function ClubHubPanel({
                                     <span className="text-sm font-bold text-white truncate">
                                       {player.nickname}
                                     </span>
-                                    <span className="text-[11px] text-[#A1A1AA]">
+                                    <span className="text-[11px] text-[#B4B4C0]">
                                       · {formatTeamRoleLabel(player.roleInTeam)}
                                     </span>
                                     {player.brawlTag && (
-                                      <span className="text-[11px] font-mono-tabular text-[#71717A]">
+                                      <span className="text-[11px] font-mono-tabular text-[#9292A0]">
                                         · {player.brawlTag}
                                       </span>
                                     )}
                                   </div>
-                                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] font-mono-tabular text-[#A1A1AA]">
+                                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] font-mono-tabular text-[#B4B4C0]">
                                     <span>
                                       Troféus:{' '}
                                       <strong className="text-white">
@@ -670,11 +670,11 @@ export function ClubHubPanel({
                             {isExpanded && (
                               <div className="grid grid-cols-1 md:grid-cols-3 gap-3 pt-2 border-t border-white/8 text-xs">
                                 <div className="bg-[#15151A] border border-white/6 rounded p-3 space-y-1.5">
-                                  <p className="text-[11px] font-semibold text-[#A1A1AA]">
+                                  <p className="text-[11px] font-semibold text-[#B4B4C0]">
                                     Brawlers no filtro
                                   </p>
                                   {player.topBrawlers.length === 0 ? (
-                                    <p className="text-[11px] text-[#71717A]">
+                                    <p className="text-[11px] text-[#9292A0]">
                                       Sem batalhas coletadas neste filtro.
                                     </p>
                                   ) : (
@@ -687,7 +687,7 @@ export function ClubHubPanel({
                                           <span className="font-sans text-white truncate">
                                             {b.brawlerName}
                                           </span>
-                                          <span className="text-[#A1A1AA]">
+                                          <span className="text-[#B4B4C0]">
                                             {b.battles}j · {b.winRate}%
                                           </span>
                                         </li>
@@ -697,11 +697,11 @@ export function ClubHubPanel({
                                 </div>
 
                                 <div className="bg-[#15151A] border border-white/6 rounded p-3 space-y-1.5">
-                                  <p className="text-[11px] font-semibold text-[#A1A1AA]">
+                                  <p className="text-[11px] font-semibold text-[#B4B4C0]">
                                     Modos no filtro
                                   </p>
                                   {player.topModes.length === 0 ? (
-                                    <p className="text-[11px] text-[#71717A]">
+                                    <p className="text-[11px] text-[#9292A0]">
                                       Sem modos registrados neste filtro.
                                     </p>
                                   ) : (
@@ -714,7 +714,7 @@ export function ClubHubPanel({
                                           <span className="font-sans text-white capitalize truncate">
                                             {md.mode}
                                           </span>
-                                          <span className="text-[#A1A1AA]">
+                                          <span className="text-[#B4B4C0]">
                                             {md.battles}j · {md.winRate}%
                                           </span>
                                         </li>
@@ -724,11 +724,11 @@ export function ClubHubPanel({
                                 </div>
 
                                 <div className="bg-[#15151A] border border-white/6 rounded p-3 space-y-1.5">
-                                  <p className="text-[11px] font-semibold text-[#A1A1AA]">
+                                  <p className="text-[11px] font-semibold text-[#B4B4C0]">
                                     Mapas no filtro
                                   </p>
                                   {player.topMaps.length === 0 ? (
-                                    <p className="text-[11px] text-[#71717A]">
+                                    <p className="text-[11px] text-[#9292A0]">
                                       Sem mapas registrados neste filtro.
                                     </p>
                                   ) : (
@@ -741,7 +741,7 @@ export function ClubHubPanel({
                                           <span className="font-sans text-white truncate">
                                             {mp.map}
                                           </span>
-                                          <span className="text-[#A1A1AA]">
+                                          <span className="text-[#B4B4C0]">
                                             {mp.battles}j · {mp.winRate}%
                                           </span>
                                         </li>
@@ -766,7 +766,7 @@ export function ClubHubPanel({
                         <Target className="w-4 h-4 text-[#EF3340]" />
                         Preparação de Treino — {selectedTeam.name}
                       </h4>
-                      <p className="text-xs text-[#A1A1AA]">
+                      <p className="text-xs text-[#B4B4C0]">
                         Baseado estritamente nas{' '}
                         <strong className="font-mono-tabular text-white">
                           {selectedTeam.analyzedBattles} partida(s) analisada(s)
@@ -792,7 +792,7 @@ export function ClubHubPanel({
                           ? 'Sem histórico de batalhas coletado para esta equipe neste filtro'
                           : `Amostra reduzida (${selectedTeam.analyzedBattles} de ${selectedTeam.minRecommendedBattles} partidas mínimas recomendadas)`}
                       </p>
-                      <p className="text-[#A1A1AA] leading-relaxed">
+                      <p className="text-[#B4B4C0] leading-relaxed">
                         {selectedTeam.analyzedBattles === 0
                           ? 'Aprove as Brawl Tags dos jogadores do elenco e aguarde uma sincronização bem-sucedida da Supercell (ou amplie o período do filtro) para gerar sugestões baseadas em mapas, modos e brawlers reais.'
                           : 'Os indicadores abaixo refletem poucas batalhas. Recomendamos sincronizar mais partidas do elenco antes de usar estas tendências como base principal de draft.'}
@@ -810,7 +810,7 @@ export function ClubHubPanel({
                         <div className="overflow-x-auto">
                           <table className="w-full text-xs">
                             <thead>
-                              <tr className="text-[#71717A] border-b border-white/8">
+                              <tr className="text-[#9292A0] border-b border-white/8">
                                 <th className="py-1 text-left">Mapa</th>
                                 <th className="py-1 text-right">Jogos</th>
                                 <th className="py-1 text-right">WR</th>
@@ -824,11 +824,11 @@ export function ClubHubPanel({
                                 >
                                   <td className="py-1.5">
                                     <span className="font-medium text-white">{m.map}</span>
-                                    <span className="block text-[10px] text-[#71717A] capitalize">
+                                    <span className="block text-[10px] text-[#9292A0] capitalize">
                                       {m.mode}
                                     </span>
                                   </td>
-                                  <td className="py-1.5 text-right font-mono-tabular text-[#A1A1AA]">
+                                  <td className="py-1.5 text-right font-mono-tabular text-[#B4B4C0]">
                                     {m.battles}
                                   </td>
                                   <td className="py-1.5 text-right font-mono-tabular font-semibold text-white">
@@ -849,7 +849,7 @@ export function ClubHubPanel({
                         <div className="overflow-x-auto">
                           <table className="w-full text-xs">
                             <thead>
-                              <tr className="text-[#71717A] border-b border-white/8">
+                              <tr className="text-[#9292A0] border-b border-white/8">
                                 <th className="py-1 text-left">Modo</th>
                                 <th className="py-1 text-right">V / D</th>
                                 <th className="py-1 text-right">WR</th>
@@ -864,7 +864,7 @@ export function ClubHubPanel({
                                   <td className="py-1.5 font-medium text-white capitalize">
                                     {md.mode}
                                   </td>
-                                  <td className="py-1.5 text-right font-mono-tabular text-[#A1A1AA]">
+                                  <td className="py-1.5 text-right font-mono-tabular text-[#B4B4C0]">
                                     {md.wins}/{md.losses}
                                   </td>
                                   <td className="py-1.5 text-right font-mono-tabular font-semibold text-white">
@@ -885,7 +885,7 @@ export function ClubHubPanel({
                         <div className="overflow-x-auto">
                           <table className="w-full text-xs">
                             <thead>
-                              <tr className="text-[#71717A] border-b border-white/8">
+                              <tr className="text-[#9292A0] border-b border-white/8">
                                 <th className="py-1 text-left">Brawler</th>
                                 <th className="py-1 text-right">Usos</th>
                                 <th className="py-1 text-right">WR</th>
@@ -898,7 +898,7 @@ export function ClubHubPanel({
                                   className="border-b border-white/5 last:border-none"
                                 >
                                   <td className="py-1.5 font-medium text-white">{b.brawlerName}</td>
-                                  <td className="py-1.5 text-right font-mono-tabular text-[#A1A1AA]">
+                                  <td className="py-1.5 text-right font-mono-tabular text-[#B4B4C0]">
                                     {b.battles}
                                   </td>
                                   <td className="py-1.5 text-right font-mono-tabular font-semibold text-white">
@@ -931,13 +931,13 @@ export function ClubHubPanel({
             <h3 className="font-display text-lg font-bold text-white">
               Confrontos Oficiais ({overview.recentOfficialResults.length})
             </h3>
-            <p className="text-xs text-[#A1A1AA]">
+            <p className="text-xs text-[#B4B4C0]">
               Seguem validação manual/administrativa e regras de visibilidade pública (/competitivo).
             </p>
           </div>
 
           {overview.recentOfficialResults.length === 0 ? (
-            <p className="text-xs text-[#71717A]">
+            <p className="text-xs text-[#9292A0]">
               Nenhuma partida oficial registrada ainda no módulo competitivo.
             </p>
           ) : (
@@ -962,13 +962,13 @@ export function ClubHubPanel({
                     className="py-3 first:pt-0 last:pb-0 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
                   >
                     <div className="space-y-0.5 min-w-0">
-                      <p className="text-[11px] text-[#71717A] truncate">
+                      <p className="text-[11px] text-[#9292A0] truncate">
                         {m.tournamentName} · {m.format} · {formatDateTimePt(m.scheduledAtIso)}
                       </p>
                       <p className="font-bold text-white font-mono-tabular">
                         {m.teamAName} ({m.nxfScore}) × ({m.opponentScore}) {m.teamBName}
                       </p>
-                      <p className="text-[11px] text-[#A1A1AA]">
+                      <p className="text-[11px] text-[#B4B4C0]">
                         <span
                           className={
                             stateDesc.tone === 'success'
@@ -977,7 +977,7 @@ export function ClubHubPanel({
                                 ? 'text-amber-300 font-semibold'
                                 : stateDesc.tone === 'danger'
                                   ? 'text-[#EF3340] font-semibold'
-                                  : 'text-[#A1A1AA]'
+                                  : 'text-[#B4B4C0]'
                           }
                         >
                           {stateDesc.label}
@@ -1022,20 +1022,20 @@ export function ClubHubPanel({
         {/* Coluna B: Batalhas coletadas pelo Battlelog (Supercell) */}
         <div className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-4">
           <div className="border-b border-white/8 pb-3 space-y-1">
-            <p className="text-[11px] font-semibold uppercase tracking-wider text-[#A1A1AA] flex items-center gap-1.5">
+            <p className="text-[11px] font-semibold uppercase tracking-wider text-[#B4B4C0] flex items-center gap-1.5">
               <Trophy className="w-3.5 h-3.5 text-[#EF3340]" />
               Origem: Battlelog Oficial Supercell (Telemetria)
             </p>
             <h3 className="font-display text-lg font-bold text-white">
               Batalhas Coletadas ({overview.recentBattlelogBattles.length})
             </h3>
-            <p className="text-xs text-[#A1A1AA]">
+            <p className="text-xs text-[#B4B4C0]">
               Coleta deduplicada para análise de treino e Match Tracker. Não substitui a validação oficial de campeonatos.
             </p>
           </div>
 
           {overview.recentBattlelogBattles.length === 0 ? (
-            <p className="text-xs text-[#71717A]">
+            <p className="text-xs text-[#9292A0]">
               Nenhuma batalha de Battlelog encontrada no filtro selecionado.
             </p>
           ) : (
@@ -1050,16 +1050,16 @@ export function ClubHubPanel({
                     <div className="space-y-0.5 min-w-0">
                       <p className="font-semibold text-white">
                         {b.map}{' '}
-                        <span className="font-normal text-[#A1A1AA] capitalize">· {b.mode}</span>
+                        <span className="font-normal text-[#B4B4C0] capitalize">· {b.mode}</span>
                       </p>
-                      <p className="text-[11px] text-[#A1A1AA] truncate">
+                      <p className="text-[11px] text-[#B4B4C0] truncate">
                         {b.matchedMembers.length > 0
                           ? b.matchedMembers
                               .map((mm) => `${mm.nickname} (${mm.brawlerName})`)
                               .join(', ')
                           : 'Participantes sincronizados'}
                       </p>
-                      <p className="text-[10px] font-mono-tabular text-[#71717A]">
+                      <p className="text-[10px] font-mono-tabular text-[#9292A0]">
                         Battlelog · {b.battleType} ·{' '}
                         {b.battleTimeMs ? formatDateTimePt(new Date(b.battleTimeMs).toISOString()) : b.battleTime}
                       </p>

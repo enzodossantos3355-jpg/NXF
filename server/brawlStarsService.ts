@@ -2861,4 +2861,327 @@ export async function getClubHubOverview(
   };
 }
 
+/**
+ * Etapa 6 — Estatísticas públicas do Battlelog por equipe (inspiradas no Brawlify).
+ * - Valida estritamente que a equipe é pública e ativa (`isPublic === true && active !== false`).
+ * - Inclui apenas integrantes com perfil público autorizado (`isActiveMember === true && moderationStatus === 'approved'`)
+ *   e avatar exclusivamente por upload interno (`resolveProfileAvatarUrl`, sem banners).
+ * - Mantém os últimos dados confirmados visíveis quando a Supercell retorna 403/erro,
+ *   SEM expor detalhes técnicos de HTTP 403, token, IP ou diagnóstico interno ao público.
+ */
+export async function getPublicTeamBrawlStats(
+  db: Firestore,
+  teamId: string,
+  options?: {
+    period?: ClubHubPeriod;
+    mode?: string;
+    map?: string;
+  },
+  deps?: Partial<BrawlServiceDeps>
+): Promise<
+  | {
+      ok: false;
+      status: number;
+      error: string;
+    }
+  | {
+      ok: true;
+      teamId: string;
+      teamName: string;
+      source: 'battlelog';
+      generatedAt: string;
+      lastUpdatedAt: string | null;
+      usingCachedData: boolean;
+      minSampleForFilters: number;
+      totalSampleBattles: number;
+      filteredSampleBattles: number;
+      hasSufficientPublicData: boolean;
+      filters: {
+        period: ClubHubPeriod;
+        mode: string;
+        map: string;
+        availableModes: string[];
+        availableMaps: string[];
+      };
+      summary: {
+        analyzedBattles: number;
+        squadBattles: number;
+        wins: number;
+        losses: number;
+        draws: number;
+        winRate: number;
+      };
+      topModes: ModeStatSummary[];
+      topMaps: MapStatSummary[];
+      topBrawlers: BrawlerStatSummary[];
+      authorizedRoster: Array<{
+        uid: string;
+        nickname: string;
+        publicRole: string;
+        roleInTeam: 'manager' | 'coach' | 'starter' | 'reserve' | 'analyst';
+        avatarUrl: string | null;
+        brawlTag: string | null;
+        trophies: number | null;
+        victories3v3: number | null;
+        analyzedBattles: number;
+        winRate: number;
+      }>;
+    }
+> {
+  const cleanTeamId = String(teamId || '').trim();
+  if (!cleanTeamId || !/^[a-zA-Z0-9_-]{1,128}$/.test(cleanTeamId)) {
+    return { ok: false, status: 400, error: 'Identificador de equipe inválido.' };
+  }
+
+  const nowMs = deps?.nowMs ? deps.nowMs() : Date.now();
+  const period: ClubHubPeriod =
+    options?.period === '7d' ||
+    options?.period === '30d' ||
+    options?.period === '90d' ||
+    options?.period === 'all'
+      ? options.period
+      : 'all';
+  const modeFilter = options?.mode ? String(options.mode).trim().slice(0, 60) : '';
+  const mapFilter = options?.map ? String(options.map).trim().slice(0, 80) : '';
+
+  const teamSnap = await db.doc(`teams/${cleanTeamId}`).get();
+  if (!teamSnap.exists) {
+    return { ok: false, status: 404, error: 'Equipe pública não encontrada.' };
+  }
+  const teamData = teamSnap.data() || {};
+  if (teamData.isPublic !== true || teamData.active === false) {
+    return { ok: false, status: 404, error: 'Equipe pública não encontrada.' };
+  }
+
+  const teamName = String(teamData.name || cleanTeamId);
+
+  const [membershipsSnap, profilesSnap, statsSnap, battlesSnap, syncStatus] =
+    await Promise.all([
+      db
+        .collection('teamMemberships')
+        .where('teamId', '==', cleanTeamId)
+        .where('status', '==', 'active')
+        .limit(50)
+        .get(),
+      db
+        .collection('publicProfiles')
+        .where('isActiveMember', '==', true)
+        .where('moderationStatus', '==', 'approved')
+        .limit(300)
+        .get(),
+      db.collection('playerStats').limit(300).get(),
+      db.collection('brawlBattles').limit(600).get(),
+      getBrawlSyncStatus({ ...deps, db }),
+    ]);
+
+  const approvedProfilesByUid = new Map<string, Record<string, unknown>>();
+  for (const d of profilesSnap.docs) {
+    const data = d.data() || {};
+    if (data.isActiveMember === true && data.moderationStatus === 'approved') {
+      approvedProfilesByUid.set(d.id, data);
+    }
+  }
+
+  const statsByUid = new Map<string, Record<string, unknown>>();
+  for (const d of statsSnap.docs) {
+    statsByUid.set(d.id, d.data() || {});
+  }
+
+  // Somente integrantes ativos cujo perfil público está aprovado para publicação
+  const authorizedMemberships = membershipsSnap.docs
+    .map((d) => d.data() || {})
+    .filter((m) => approvedProfilesByUid.has(String(m.uid || '')))
+    .sort((a, b) => {
+      const ra = TEAM_ROLE_ORDER[String(a.roleInTeam || 'starter')] ?? 9;
+      const rb = TEAM_ROLE_ORDER[String(b.roleInTeam || 'starter')] ?? 9;
+      return ra - rb || String(a.nickname || '').localeCompare(String(b.nickname || ''));
+    });
+
+  const approvedTags: string[] = [];
+  for (const mem of authorizedMemberships) {
+    const uid = String(mem.uid || '');
+    const prof = approvedProfilesByUid.get(uid) || {};
+    const stat = statsByUid.get(uid) || {};
+    // Usa Brawl Tag pública aprovada (ou tag sincronizada associada ao perfil aprovado)
+    const rawTag =
+      prof.brawlTagApproved === true && typeof prof.brawlTag === 'string'
+        ? prof.brawlTag
+        : typeof stat.brawlTag === 'string'
+          ? stat.brawlTag
+          : '';
+    const normTag = normalizeBrawlTag(rawTag);
+    if (normTag) approvedTags.push(normTag);
+  }
+  const approvedTagSet = new Set(approvedTags);
+
+  const allTeamBattles: ParsedBrawlBattle[] = battlesSnap.docs
+    .map((d) => {
+      const data = d.data() || {};
+      const bt = String(data.battleTime || '');
+      const btMs = Number(data.battleTimeMs || 0) || parseBrawlBattleTimeMs(bt);
+      return {
+        battleId: String(data.battleId || d.id),
+        battleTime: bt,
+        battleTimeMs: btMs,
+        mode: String(data.mode || 'unknown'),
+        map: String(data.map || 'Desconhecido'),
+        battleType: String(data.battleType || 'unknown'),
+        duration: typeof data.duration === 'number' ? data.duration : null,
+        starPlayerTag: data.starPlayerTag ? String(data.starPlayerTag) : null,
+        teams: Array.isArray(data.teams) ? (data.teams as BrawlBattlePlayer[][]) : [],
+        participantTags: Array.isArray(data.participantTags)
+          ? (data.participantTags as string[])
+          : [],
+        perspectives:
+          (data.perspectives as Record<string, 'victory' | 'defeat' | 'draw' | 'unknown'>) || {},
+        sourceTag: '',
+        sourceResult: 'unknown' as const,
+      };
+    })
+    .filter(
+      (b) =>
+        approvedTagSet.size > 0 &&
+        b.participantTags.some((pt) => approvedTagSet.has(normalizeBrawlTag(pt)))
+    )
+    .sort((a, b) => (b.battleTimeMs || 0) - (a.battleTimeMs || 0));
+
+  const totalSampleBattles = allTeamBattles.length;
+  const hasSufficientPublicData = totalSampleBattles >= MIN_RECOMMENDED_PREP_BATTLES;
+
+  const periodCutoffMs =
+    period === '7d'
+      ? nowMs - 7 * 24 * 3600 * 1000
+      : period === '30d'
+        ? nowMs - 30 * 24 * 3600 * 1000
+        : period === '90d'
+          ? nowMs - 90 * 24 * 3600 * 1000
+          : 0;
+
+  const periodTeamBattles = allTeamBattles.filter((b) => {
+    if (periodCutoffMs > 0 && b.battleTimeMs > 0 && b.battleTimeMs < periodCutoffMs) {
+      return false;
+    }
+    return true;
+  });
+
+  const availableModes = Array.from(
+    new Set(periodTeamBattles.map((b) => b.mode).filter((m) => m && m !== 'unknown'))
+  ).sort();
+  const availableMaps = Array.from(
+    new Set(
+      periodTeamBattles
+        .filter((b) => !modeFilter || modeFilter === 'all' || b.mode === modeFilter)
+        .map((b) => b.map)
+        .filter((mp) => mp && mp !== 'Desconhecido')
+    )
+  ).sort();
+
+  const filteredTeamBattles = periodTeamBattles.filter((b) => {
+    if (modeFilter && modeFilter !== 'all' && b.mode !== modeFilter) return false;
+    if (mapFilter && mapFilter !== 'all' && b.map !== mapFilter) return false;
+    return true;
+  });
+
+  const teamComputed = computeTeamAnalyticsFromBattles(
+    {
+      teamId: cleanTeamId,
+      teamName,
+      memberTags: approvedTags,
+    },
+    filteredTeamBattles
+  );
+
+  const authorizedRoster = authorizedMemberships.map((mem) => {
+    const uid = String(mem.uid || '');
+    const prof = approvedProfilesByUid.get(uid) || {};
+    const stat = statsByUid.get(uid) || {};
+    const nickname = String(prof.nickname || mem.nickname || uid);
+    const publicRole = String(prof.publicRole || 'Integrante');
+    const roleInTeam = String(mem.roleInTeam || 'starter') as
+      | 'manager'
+      | 'coach'
+      | 'starter'
+      | 'reserve'
+      | 'analyst';
+    const publicApprovedTag =
+      prof.brawlTagApproved === true && typeof prof.brawlTag === 'string'
+        ? normalizeBrawlTag(prof.brawlTag) || null
+        : null;
+    const statsTag =
+      publicApprovedTag ||
+      (typeof stat.brawlTag === 'string' ? normalizeBrawlTag(stat.brawlTag) || null : null);
+
+    const computedPlayer = statsTag
+      ? computePlayerAnalyticsFromBattles(
+          { uid, displayName: nickname, brawlTag: statsTag },
+          filteredTeamBattles
+        )
+      : null;
+
+    return {
+      uid,
+      nickname,
+      publicRole,
+      roleInTeam,
+      // Foto exclusivamente por upload interno, sem banner e sem links externos
+      avatarUrl: resolveProfileAvatarUrl(
+        typeof prof.avatarUrl === 'string' ? prof.avatarUrl : null
+      ),
+      brawlTag: publicApprovedTag,
+      trophies: typeof stat.trophies === 'number' ? stat.trophies : null,
+      victories3v3: typeof stat.victories3v3 === 'number' ? stat.victories3v3 : null,
+      analyzedBattles: computedPlayer?.totalBattles ?? 0,
+      winRate: computedPlayer?.winRate ?? 0,
+    };
+  });
+
+  // Última data confirmada (nunca inclui timestamps de falha 403 nem detalhes técnicos)
+  const confirmedTimestamps = [
+    syncStatus.lastSuccessAt,
+    ...authorizedMemberships.map((m) => {
+      const st = statsByUid.get(String(m.uid || ''));
+      return st && st.syncStatus === 'ok' ? formatTs(st.lastSyncedAt) : null;
+    }),
+    allTeamBattles[0]?.battleTimeMs
+      ? new Date(allTeamBattles[0].battleTimeMs).toISOString()
+      : null,
+  ].filter((t): t is string => Boolean(t));
+  confirmedTimestamps.sort((a, b) => Date.parse(b) - Date.parse(a));
+  const lastUpdatedAt = confirmedTimestamps[0] || null;
+
+  return {
+    ok: true as const,
+    teamId: cleanTeamId,
+    teamName,
+    source: 'battlelog' as const,
+    generatedAt: new Date(nowMs).toISOString(),
+    lastUpdatedAt,
+    usingCachedData: !syncStatus.isOperational && totalSampleBattles > 0,
+    minSampleForFilters: MIN_RECOMMENDED_PREP_BATTLES,
+    totalSampleBattles,
+    filteredSampleBattles: teamComputed.totalBattles,
+    hasSufficientPublicData,
+    filters: {
+      period,
+      mode: modeFilter || 'all',
+      map: mapFilter || 'all',
+      availableModes,
+      availableMaps,
+    },
+    summary: {
+      analyzedBattles: teamComputed.totalBattles,
+      squadBattles: teamComputed.squadBattles,
+      wins: teamComputed.wins,
+      losses: teamComputed.losses,
+      draws: teamComputed.draws,
+      winRate: teamComputed.winRate,
+    },
+    topModes: teamComputed.modeStats.slice(0, 8),
+    topMaps: teamComputed.mapStats.slice(0, 10),
+    topBrawlers: teamComputed.brawlerStats.slice(0, 12),
+    authorizedRoster,
+  };
+}
+
+
 

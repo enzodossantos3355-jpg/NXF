@@ -19,6 +19,7 @@ import {
   getBrawlAutomationPipeline,
   getBrawlSyncStatus,
   getClubHubOverview,
+  getPublicTeamBrawlStats,
   lookupBrawlPlayerByTag,
   normalizeBrawlToken,
   parseBattlelogItem,
@@ -115,6 +116,18 @@ import {
   RECRUITMENT_FORM_FIELDS,
   readTagVerificationStatus,
 } from '../src/lib/recruitmentHelpers.ts';
+import {
+  buildPublicMatchViewModel,
+  getRecruitmentCtaLabel,
+  isPubliclyVisibleMatch,
+  isValidPublicHttpUrl,
+  isValidatedPublicResult,
+  PUBLIC_STATS_MIN_SAMPLE,
+  selectLatestValidatedResult,
+  selectMemberNextMatch,
+  selectMemberNextTraining,
+  selectNextPublicMatch,
+} from '../src/lib/publicPortalHelpers.ts';
 
 type PlainRecord = Record<string, unknown>;
 
@@ -4081,8 +4094,470 @@ test('Etapa 5 (Parte 5): Central do Clube NXF (Brawlify-inspired) cobre equipe c
   assert.equal(hubEmpty.selectedTeam?.topMaps.length, 0);
 });
 
+test('Etapa 6 (Portal Público): Home encontra próximo confronto, resultado validado aparece, streamUrl é validada, privadas ficam bloqueadas e CTA usa Recrutamento sem vagas', () => {
+  const nowMs = Date.parse('2026-12-10T18:00:00.000Z');
 
+  const matches = [
+    // Partida privada (rascunho interno) mais próxima — NUNCA pode aparecer no portal público
+    {
+      id: 'm_private',
+      teamId: 'nxf-alpha',
+      teamName: 'NXF Alpha',
+      opponentName: 'Scrim Secreta',
+      tournamentName: 'Treino Fechado',
+      format: 'MD3' as const,
+      scheduledAt: Timestamp.fromMillis(nowMs + 1 * 3600 * 1000),
+      status: 'scheduled' as const,
+      nxfScore: 0,
+      opponentScore: 0,
+      isPublic: false,
+      enteredBy: 'admin_interno',
+      streamUrl: 'https://twitch.tv/privada',
+    },
+    // Partida cancelada pública — também não pode aparecer como próximo confronto
+    {
+      id: 'm_cancelled',
+      teamId: 'nxf-alpha',
+      teamName: 'NXF Alpha',
+      opponentName: 'Cancelado FC',
+      tournamentName: 'Liga NXF',
+      format: 'MD3' as const,
+      scheduledAt: Timestamp.fromMillis(nowMs + 2 * 3600 * 1000),
+      status: 'cancelled' as const,
+      nxfScore: 0,
+      opponentScore: 0,
+      isPublic: true,
+      enteredBy: 'admin_interno',
+    },
+    // Próximo confronto público válido
+    {
+      id: 'm_next_public',
+      teamId: 'nxf-alpha',
+      teamName: 'NXF Alpha',
+      opponentName: 'Titan Gaming',
+      tournamentName: 'Copa Sul-Americana',
+      stage: 'playoffs' as const,
+      bracketSlot: 'SF1',
+      format: 'MD5' as const,
+      scheduledAt: Timestamp.fromMillis(nowMs + 5 * 3600 * 1000),
+      status: 'scheduled' as const,
+      nxfScore: 0,
+      opponentScore: 0,
+      isPublic: true,
+      enteredBy: 'admin_interno',
+      streamUrl: 'https://twitch.tv/nexofury',
+    },
+    // Resultado validado mais antigo
+    {
+      id: 'm_done_old',
+      teamId: 'nxf-alpha',
+      teamName: 'NXF Alpha',
+      opponentName: 'Vortex Crew',
+      tournamentName: 'Liga NXF',
+      format: 'MD3' as const,
+      scheduledAt: Timestamp.fromMillis(nowMs - 48 * 3600 * 1000),
+      confirmedAt: Timestamp.fromMillis(nowMs - 47 * 3600 * 1000),
+      status: 'completed' as const,
+      nxfScore: 2,
+      opponentScore: 0,
+      isPublic: true,
+      locked: true,
+      resultSource: 'manual' as const,
+      enteredBy: 'admin_interno',
+      confirmedBy: 'admin_interno',
+      streamUrl: 'javascript:alert(1)',
+    },
+    // Resultado validado mais recente (deve subir para Home, página da partida e histórico da equipe)
+    {
+      id: 'm_done_latest',
+      teamId: 'nxf-alpha',
+      teamName: 'NXF Alpha',
+      opponentName: 'Rival Zenith',
+      tournamentName: 'Copa Sul-Americana',
+      format: 'MD5' as const,
+      scheduledAt: Timestamp.fromMillis(nowMs - 8 * 3600 * 1000),
+      confirmedAt: Timestamp.fromMillis(nowMs - 6 * 3600 * 1000),
+      status: 'completed' as const,
+      nxfScore: 3,
+      opponentScore: 1,
+      isPublic: true,
+      locked: true,
+      resultSource: 'hybrid' as const,
+      enteredBy: 'admin_interno',
+      confirmedBy: 'admin_interno',
+    },
+    // Resultado concluído, mas PRIVADO — não pode aparecer como último resultado público
+    {
+      id: 'm_done_private',
+      teamId: 'nxf-alpha',
+      teamName: 'NXF Alpha',
+      opponentName: 'Scrim Privada',
+      tournamentName: 'Interno',
+      format: 'MD3' as const,
+      scheduledAt: Timestamp.fromMillis(nowMs - 2 * 3600 * 1000),
+      confirmedAt: Timestamp.fromMillis(nowMs - 1 * 3600 * 1000),
+      status: 'completed' as const,
+      nxfScore: 2,
+      opponentScore: 1,
+      isPublic: false,
+      locked: true,
+      enteredBy: 'admin_interno',
+    },
+  ];
 
+  // Privacidade: privadas e canceladas são bloqueadas
+  assert.equal(isPubliclyVisibleMatch(matches[0]), false);
+  assert.equal(isPubliclyVisibleMatch(matches[1]), false);
+  assert.equal(isPubliclyVisibleMatch(matches[2]), true);
+  assert.equal(isValidatedPublicResult(matches[5]), false);
+  assert.equal(isValidatedPublicResult(matches[4]), true);
 
+  // Visitante encontra o próximo confronto público correto (ignora privada e cancelada)
+  const nextPublic = selectNextPublicMatch(matches, nowMs);
+  assert.equal(nextPublic?.id, 'm_next_public');
+  assert.equal(nextPublic?.opponentName, 'Titan Gaming');
+  assert.equal(nextPublic?.tournamentName, 'Copa Sul-Americana');
 
+  // Último resultado validado reflete a confirmação pública mais recente (ignora resultado privado mais novo)
+  const latestValidated = selectLatestValidatedResult(matches);
+  assert.equal(latestValidated?.id, 'm_done_latest');
+  assert.equal(latestValidated?.nxfScore, 3);
+  assert.equal(latestValidated?.opponentScore, 1);
 
+  // Projeção pública de partida: valida streamUrl segura, rejeita javascript: e não expõe campos internos
+  const nextVm = buildPublicMatchViewModel(matches[2]);
+  assert.equal(nextVm.streamUrl, 'https://twitch.tv/nexofury');
+  assert.equal(nextVm.stageLabel, 'Playoffs · SF1');
+  assert.equal(nextVm.showScore, false);
+  assert.equal('enteredBy' in nextVm, false);
+  assert.equal('confirmedBy' in nextVm, false);
+
+  const oldDoneVm = buildPublicMatchViewModel(matches[3]);
+  assert.equal(oldDoneVm.streamUrl, null); // javascript:alert(1) bloqueado!
+  assert.equal(oldDoneVm.isFinalValidated, true);
+  assert.equal(oldDoneVm.showScore, true);
+
+  const latestVm = buildPublicMatchViewModel(matches[4]);
+  assert.equal(latestVm.streamUrl, null); // sem transmissão cadastrada -> oculto
+  assert.equal(latestVm.scoreA, 3);
+  assert.equal(latestVm.scoreB, 1);
+  assert.match(latestVm.resultOriginLabel, /Resultado oficial NXF/i);
+
+  // Validação de URLs públicas e rótulo do link de recrutamento sem vagas abertas
+  assert.equal(isValidPublicHttpUrl('https://youtube.com/@nxf'), 'https://youtube.com/@nxf');
+  assert.equal(isValidPublicHttpUrl('javascript:alert(1)'), null);
+  assert.equal(isValidPublicHttpUrl('data:text/html,xss'), null);
+  assert.equal(isValidPublicHttpUrl(''), null);
+  assert.equal(getRecruitmentCtaLabel(0), 'Recrutamento');
+  assert.equal(getRecruitmentCtaLabel(2), 'Vagas abertas');
+});
+
+test('Etapa 6 (Páginas de Equipe e Supercell 403): bloqueia equipes privadas, filtra perfis autorizados, oculta filtros sem histórico e mantém dados confirmados sem vazar 403', async () => {
+  const nowMs = Date.parse('2026-12-10T18:00:00.000Z');
+  const recentMs = nowMs - 2 * 24 * 3600 * 1000;
+  const oldMs = nowMs - 20 * 24 * 3600 * 1000;
+
+  const { db } = createMockFirestore({
+    'brawlSyncMeta/global': {
+      status: 'error',
+      lastHttpStatus: 403,
+      lastError: 'HTTP 403 accessDenied.invalidIp: API key does not allow access from IP 10.20.30.40',
+      lastSuccessAt: Timestamp.fromMillis(nowMs - 5 * 3600 * 1000),
+      lastRunAt: Timestamp.fromMillis(nowMs - 10 * 60 * 1000),
+    },
+    'teams/nxf-public': {
+      id: 'nxf-public',
+      name: 'NXF Principal',
+      category: 'Principal',
+      active: true,
+      isPublic: true,
+    },
+    'teams/nxf-empty': {
+      id: 'nxf-empty',
+      name: 'NXF Academy',
+      category: 'Academy',
+      active: true,
+      isPublic: true,
+    },
+    'teams/nxf-private': {
+      id: 'nxf-private',
+      name: 'NXF Laboratório',
+      category: 'Interna',
+      active: true,
+      isPublic: false,
+    },
+    'teams/nxf-archived': {
+      id: 'nxf-archived',
+      name: 'NXF 2024',
+      category: 'Legado',
+      active: false,
+      isPublic: true,
+    },
+    // Integrante 1: aprovado, avatar de upload interno
+    'teamMemberships/nxf-public_p1': {
+      teamId: 'nxf-public',
+      uid: 'p1',
+      nickname: 'Vortex',
+      roleInTeam: 'starter',
+      status: 'active',
+    },
+    'publicProfiles/p1': {
+      uid: 'p1',
+      nickname: 'Vortex',
+      publicRole: 'Titular',
+      brawlTag: '#2PP111',
+      brawlTagApproved: true,
+      isActiveMember: true,
+      moderationStatus: 'approved',
+      avatarUrl: '/api/media/media_vortex_ok',
+    },
+    'playerStats/p1': {
+      uid: 'p1',
+      brawlTag: '#2PP111',
+      trophies: 64200,
+      victories3v3: 15100,
+      syncStatus: 'error', // 403 recente, mas mantém últimos números confirmados!
+      lastSyncedAt: Timestamp.fromMillis(nowMs - 5 * 3600 * 1000),
+    },
+    // Integrante 2: aprovado, mas com URL externa legada -> avatar deve virar null (sem link externo)
+    'teamMemberships/nxf-public_p2': {
+      teamId: 'nxf-public',
+      uid: 'p2',
+      nickname: 'Blaze',
+      roleInTeam: 'reserve',
+      status: 'active',
+    },
+    'publicProfiles/p2': {
+      uid: 'p2',
+      nickname: 'Blaze',
+      publicRole: 'Reserva',
+      brawlTag: '#2PP222',
+      brawlTagApproved: true,
+      isActiveMember: true,
+      moderationStatus: 'approved',
+      avatarUrl: 'https://externo.exemplo/foto.png',
+    },
+    // Integrante 3: perfil pendente de moderação -> NÃO pode aparecer no elenco público
+    'teamMemberships/nxf-public_p3': {
+      teamId: 'nxf-public',
+      uid: 'p3',
+      nickname: 'Oculto',
+      roleInTeam: 'starter',
+      status: 'active',
+    },
+    'publicProfiles/p3': {
+      uid: 'p3',
+      nickname: 'Oculto',
+      publicRole: 'Titular',
+      brawlTag: '#2PP333',
+      brawlTagApproved: true,
+      isActiveMember: true,
+      moderationStatus: 'pending',
+    },
+    // 3 batalhas confirmadas no Battlelog (amostra >= PUBLIC_STATS_MIN_SAMPLE)
+    'brawlBattles/pub_1': {
+      battleId: 'pub_1',
+      battleTime: '20261208T180000.000Z',
+      battleTimeMs: recentMs,
+      mode: 'bounty',
+      map: 'Shooting Star',
+      battleType: 'ranked',
+      participantTags: ['#2PP111', '#2PP222', '#OPP1'],
+      perspectives: { '#2PP111': 'victory' },
+      teams: [
+        [
+          { tag: '#2PP111', name: 'Vortex', brawlerName: 'PIPER', brawlerId: 1, power: 11, trophies: 900 },
+          { tag: '#2PP222', name: 'Blaze', brawlerName: 'ANGELO', brawlerId: 2, power: 11, trophies: 880 },
+        ],
+        [{ tag: '#OPP1', name: 'Rival', brawlerName: 'BROCK', brawlerId: 3, power: 11, trophies: 850 }],
+      ],
+    },
+    'brawlBattles/pub_2': {
+      battleId: 'pub_2',
+      battleTime: '20261208T181500.000Z',
+      battleTimeMs: recentMs + 900_000,
+      mode: 'bounty',
+      map: 'Shooting Star',
+      battleType: 'ranked',
+      participantTags: ['#2PP111', '#OPP1'],
+      perspectives: { '#2PP111': 'victory' },
+      teams: [
+        [{ tag: '#2PP111', name: 'Vortex', brawlerName: 'PIPER', brawlerId: 1, power: 11, trophies: 900 }],
+        [{ tag: '#OPP1', name: 'Rival', brawlerName: 'BELLE', brawlerId: 4, power: 11, trophies: 850 }],
+      ],
+    },
+    'brawlBattles/pub_3': {
+      battleId: 'pub_3',
+      battleTime: '20261120T180000.000Z',
+      battleTimeMs: oldMs,
+      mode: 'gemGrab',
+      map: 'Hard Rock Mine',
+      battleType: 'ranked',
+      participantTags: ['#2PP111', '#OPP1'],
+      perspectives: { '#2PP111': 'defeat' },
+      teams: [
+        [{ tag: '#2PP111', name: 'Vortex', brawlerName: 'GENE', brawlerId: 5, power: 11, trophies: 900 }],
+        [{ tag: '#OPP1', name: 'Rival', brawlerName: 'TARA', brawlerId: 6, power: 11, trophies: 850 }],
+      ],
+    },
+  });
+
+  // 1. Equipe privada e equipe arquivada retornam 404 na API pública
+  const privRes = await getPublicTeamBrawlStats(db, 'nxf-private', undefined, {
+    token: 'dummy',
+    nowMs: () => nowMs,
+  });
+  assert.equal(privRes.ok, false);
+  if (!privRes.ok) assert.equal(privRes.status, 404);
+
+  const archRes = await getPublicTeamBrawlStats(db, 'nxf-archived', undefined, {
+    token: 'dummy',
+    nowMs: () => nowMs,
+  });
+  assert.equal(archRes.ok, false);
+  if (!archRes.ok) assert.equal(archRes.status, 404);
+
+  // 2. Equipe pública com histórico durante falha Supercell 403:
+  //    preserva dados confirmados, aplica filtros, exclui perfil pendente e NÃO vaza detalhes técnicos de 403
+  const pubAll = await getPublicTeamBrawlStats(
+    db,
+    'nxf-public',
+    { period: 'all' },
+    { token: 'dummy', nowMs: () => nowMs }
+  );
+  assert.equal(pubAll.ok, true);
+  if (!pubAll.ok) return;
+  assert.equal(pubAll.source, 'battlelog');
+  assert.equal(pubAll.usingCachedData, true);
+  assert.ok(pubAll.lastUpdatedAt);
+  assert.equal(pubAll.totalSampleBattles, 3);
+  assert.equal(pubAll.hasSufficientPublicData, true);
+  assert.equal(pubAll.minSampleForFilters, PUBLIC_STATS_MIN_SAMPLE);
+  assert.equal(pubAll.topModes[0].mode, 'bounty');
+  assert.equal(pubAll.topMaps[0].map, 'Shooting Star');
+
+  // Somente p1 e p2 (aprovados) entram no elenco público; p3 (pendente) fica fora
+  assert.equal(pubAll.authorizedRoster.length, 2);
+  assert.equal(pubAll.authorizedRoster.some((m) => m.uid === 'p3'), false);
+  const pubP1 = pubAll.authorizedRoster.find((m) => m.uid === 'p1');
+  const pubP2 = pubAll.authorizedRoster.find((m) => m.uid === 'p2');
+  assert.equal(pubP1?.avatarUrl, '/api/media/media_vortex_ok');
+  assert.equal(pubP1?.trophies, 64200);
+  assert.equal(pubP2?.avatarUrl, null); // link externo removido
+
+  // Zero vazamento de detalhes técnicos de 403 / IP / erro interno na resposta pública
+  const serialized = JSON.stringify(pubAll);
+  assert.equal(serialized.includes('403'), false);
+  assert.equal(serialized.includes('invalidIp'), false);
+  assert.equal(serialized.includes('10.20.30.40'), false);
+  assert.equal(serialized.includes('lastError'), false);
+  assert.equal(serialized.includes('lastHttpStatus'), false);
+
+  // Filtro por período (7d) e modo ('bounty') reduz amostra filtrada mantendo filtros disponíveis
+  const pub7d = await getPublicTeamBrawlStats(
+    db,
+    'nxf-public',
+    { period: '7d', mode: 'bounty' },
+    { token: 'dummy', nowMs: () => nowMs }
+  );
+  assert.equal(pub7d.ok, true);
+  if (pub7d.ok) {
+    assert.equal(pub7d.totalSampleBattles, 3);
+    assert.equal(pub7d.filteredSampleBattles, 2);
+    assert.equal(pub7d.summary.winRate, 100);
+  }
+
+  // 3. Equipe pública sem histórico do Battlelog -> hasSufficientPublicData=false (filtros ocultos no frontend)
+  const emptyTeam = await getPublicTeamBrawlStats(
+    db,
+    'nxf-empty',
+    { period: 'all' },
+    { token: 'dummy', nowMs: () => nowMs }
+  );
+  assert.equal(emptyTeam.ok, true);
+  if (emptyTeam.ok) {
+    assert.equal(emptyTeam.totalSampleBattles, 0);
+    assert.equal(emptyTeam.hasSufficientPublicData, false);
+    assert.equal(emptyTeam.topMaps.length, 0);
+    assert.equal(emptyTeam.topModes.length, 0);
+  }
+});
+
+test('Etapa 6 (Área do Integrante): seleciona próximo treino e partida da equipe vinculada e trata jogador sem equipe', () => {
+  const nowMs = Date.parse('2026-12-10T18:00:00.000Z');
+
+  const trainings = [
+    // Treino de outra equipe (não vinculada ao jogador)
+    {
+      id: 'tr_other_team',
+      teamId: 'nxf-beta',
+      teamName: 'NXF Beta',
+      title: 'Treino Beta',
+      scheduledAt: Timestamp.fromMillis(nowMs + 1 * 3600 * 1000),
+      durationMinutes: 60,
+      createdBy: 'coach1',
+      status: 'scheduled' as const,
+    },
+    // Treino concluído da equipe do jogador (ignorar)
+    {
+      id: 'tr_done',
+      teamId: 'nxf-alpha',
+      teamName: 'NXF Alpha',
+      title: 'Treino Encerrado',
+      scheduledAt: Timestamp.fromMillis(nowMs + 2 * 3600 * 1000),
+      durationMinutes: 60,
+      createdBy: 'coach1',
+      status: 'completed' as const,
+    },
+    // Próximo treino válido da equipe do jogador
+    {
+      id: 'tr_alpha_next',
+      teamId: 'nxf-alpha',
+      teamName: 'NXF Alpha',
+      title: 'Draft Bounty & Knockout',
+      scheduledAt: Timestamp.fromMillis(nowMs + 4 * 3600 * 1000),
+      durationMinutes: 90,
+      createdBy: 'coach1',
+      status: 'scheduled' as const,
+    },
+  ];
+
+  const matches = [
+    {
+      id: 'm_other_team',
+      teamId: 'nxf-beta',
+      teamName: 'NXF Beta',
+      opponentName: 'Outro Clube',
+      format: 'MD3' as const,
+      scheduledAt: Timestamp.fromMillis(nowMs + 3 * 3600 * 1000),
+      status: 'scheduled' as const,
+      nxfScore: 0,
+      opponentScore: 0,
+      isPublic: true,
+      enteredBy: 'admin1',
+    },
+    {
+      id: 'm_alpha_next',
+      teamId: 'nxf-alpha',
+      teamName: 'NXF Alpha',
+      opponentName: 'Apex Esports',
+      format: 'MD5' as const,
+      scheduledAt: Timestamp.fromMillis(nowMs + 10 * 3600 * 1000),
+      status: 'scheduled' as const,
+      nxfScore: 0,
+      opponentScore: 0,
+      isPublic: true,
+      enteredBy: 'admin1',
+    },
+  ];
+
+  // Jogador vinculado à equipe nxf-alpha recebe exatamente o próximo treino e partida da sua equipe
+  const nextTr = selectMemberNextTraining(trainings, ['nxf-alpha'], nowMs);
+  assert.equal(nextTr?.id, 'tr_alpha_next');
+  const nextM = selectMemberNextMatch(matches, ['nxf-alpha'], nowMs);
+  assert.equal(nextM?.id, 'm_alpha_next');
+
+  // Jogador sem equipe vinculada retorna null limpo (aciona aviso de "sem equipe vinculada")
+  assert.equal(selectMemberNextTraining(trainings, [], nowMs), null);
+  assert.equal(selectMemberNextMatch(matches, [], nowMs), null);
+});

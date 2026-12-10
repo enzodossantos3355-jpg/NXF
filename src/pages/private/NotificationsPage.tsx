@@ -40,6 +40,15 @@ interface DispatchReport {
 }
 
 type NotificationsTab = 'inbox' | 'compose';
+type InboxFilter = 'all' | 'unread';
+
+const CATEGORY_LABELS: Record<string, string> = {
+  system: 'Comunicado geral',
+  training: 'Treino',
+  match: 'Partida',
+  recruitment: 'Recrutamento',
+  admin: 'Administração',
+};
 
 export function NotificationsPage() {
   const { firebaseUser, capabilities } = useAuth();
@@ -47,7 +56,14 @@ export function NotificationsPage() {
     capabilities.isAnyAdmin || capabilities.isManager || capabilities.isCoach;
 
   const [activeTab, setActiveTab] = useState<NotificationsTab>('inbox');
+  const [inboxFilter, setInboxFilter] = useState<InboxFilter>('all');
   const [items, setItems] = useState<NotificationItem[]>([]);
+  const [loadingInbox, setLoadingInbox] = useState(true);
+  const [inboxError, setInboxError] = useState('');
+  const [reloadKey, setReloadKey] = useState(0);
+  const [markingId, setMarkingId] = useState<string | null>(null);
+  const [markingAllRead, setMarkingAllRead] = useState(false);
+
   const [teams, setTeams] = useState<Team[]>([]);
   const [pushEnabled, setPushEnabled] = useState(false);
 
@@ -63,7 +79,9 @@ export function NotificationsPage() {
   const [teamFilter, setTeamFilter] = useState('all');
   const [selectedUids, setSelectedUids] = useState<Set<string>>(new Set());
 
-  const [category, setCategory] = useState<'system' | 'training' | 'match' | 'recruitment' | 'admin'>('system');
+  const [category, setCategory] = useState<
+    'system' | 'training' | 'match' | 'recruitment' | 'admin'
+  >('system');
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
   const [showPreviewConfirm, setShowPreviewConfirm] = useState(false);
@@ -75,17 +93,25 @@ export function NotificationsPage() {
 
   useEffect(() => {
     if (!firebaseUser) return;
+    setLoadingInbox(true);
+    setInboxError('');
+
     const u1 = onSnapshot(
       query(
         collection(db, 'notifications'),
         where('recipientUid', '==', firebaseUser.uid),
         orderBy('createdAt', 'desc')
       ),
-      (s) =>
+      (s) => {
         setItems(
           s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<NotificationItem, 'id'>) }))
-        ),
-      () => {}
+        );
+        setLoadingInbox(false);
+      },
+      (err) => {
+        setInboxError(err.message || 'Não foi possível carregar seus avisos.');
+        setLoadingInbox(false);
+      }
     );
 
     const u2 = onSnapshot(
@@ -109,7 +135,7 @@ export function NotificationsPage() {
       u2();
       u3();
     };
-  }, [firebaseUser]);
+  }, [firebaseUser, reloadKey]);
 
   const loadEligibleRecipients = useCallback(async () => {
     if (!firebaseUser || !canSendNotices) return;
@@ -169,7 +195,13 @@ export function NotificationsPage() {
     });
   }, [allEligible, recipientSearch, teamFilter]);
 
-  const unreadCount = useMemo(() => items.filter((n) => !n.read).length, [items]);
+  const unreadItems = useMemo(() => items.filter((n) => !n.read), [items]);
+  const unreadCount = unreadItems.length;
+
+  const visibleInboxItems = useMemo(
+    () => (inboxFilter === 'unread' ? unreadItems : items),
+    [inboxFilter, items, unreadItems]
+  );
 
   const allFilteredSelected =
     filteredRecipients.length > 0 &&
@@ -250,12 +282,33 @@ export function NotificationsPage() {
   };
 
   const handleMarkRead = async (item: NotificationItem) => {
-    if (item.read) return;
+    if (item.read || markingId === item.id) return;
+    setMarkingId(item.id);
+    setErrorMsg('');
     try {
       await updateDoc(doc(db, 'notifications', item.id), { read: true });
     } catch (err) {
       console.error('Erro ao marcar notificação como lida:', err);
       setErrorMsg('Não foi possível marcar o aviso como lido.');
+    } finally {
+      setMarkingId(null);
+    }
+  };
+
+  const handleMarkAllRead = async () => {
+    if (unreadItems.length === 0 || markingAllRead) return;
+    setMarkingAllRead(true);
+    setErrorMsg('');
+    try {
+      await Promise.all(
+        unreadItems.map((n) => updateDoc(doc(db, 'notifications', n.id), { read: true }))
+      );
+      setFeedback(`${unreadItems.length} aviso(s) marcado(s) como lido(s).`);
+    } catch (err) {
+      console.error('Erro ao marcar todos os avisos como lidos:', err);
+      setErrorMsg('Não foi possível marcar todos os avisos como lidos.');
+    } finally {
+      setMarkingAllRead(false);
     }
   };
 
@@ -335,7 +388,7 @@ export function NotificationsPage() {
               className={`px-3.5 min-h-[44px] sm:min-h-[40px] rounded-md text-xs font-semibold border transition-colors ${
                 pushEnabled
                   ? 'bg-[#202027] border-emerald-500/45 text-white'
-                  : 'bg-[#15151A] border-white/10 text-[#A1A1AA] hover:text-white'
+                  : 'bg-[#15151A] border-white/12 text-[#B4B4C0] hover:text-white'
               }`}
             >
               {pushEnabled ? 'Push ativado' : 'Ativar Push (FCM)'}
@@ -371,42 +424,111 @@ export function NotificationsPage() {
 
       {/* ABA 1: AVISOS RECEBIDOS */}
       {activeTab === 'inbox' && (
-        <section className="space-y-3">
-          {items.length === 0 ? (
+        <section className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setInboxFilter('all')}
+                className={`px-3.5 min-h-[38px] rounded-md text-xs font-medium transition-colors ${
+                  inboxFilter === 'all'
+                    ? 'bg-[#DC172B] text-white'
+                    : 'bg-[#15151A] border border-white/10 text-[#B4B4C0] hover:text-white'
+                }`}
+              >
+                Todos ({items.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setInboxFilter('unread')}
+                className={`px-3.5 min-h-[38px] rounded-md text-xs font-medium transition-colors ${
+                  inboxFilter === 'unread'
+                    ? 'bg-[#DC172B] text-white'
+                    : 'bg-[#15151A] border border-white/10 text-[#B4B4C0] hover:text-white'
+                }`}
+              >
+                Não lidos ({unreadCount})
+              </button>
+            </div>
+
+            {unreadCount > 0 && (
+              <button
+                type="button"
+                disabled={markingAllRead}
+                onClick={() => void handleMarkAllRead()}
+                className="inline-flex items-center gap-1.5 px-3.5 min-h-[38px] rounded-md bg-[#202027] hover:bg-[#2B2B35] border border-white/12 disabled:opacity-50 text-xs font-semibold text-white transition-colors"
+              >
+                <CheckCheck className="w-3.5 h-3.5 text-[#EF3340]" />
+                {markingAllRead
+                  ? 'Marcando...'
+                  : `Marcar todas como lidas (${unreadCount})`}
+              </button>
+            )}
+          </div>
+
+          {loadingInbox ? (
+            <LoadingSkeleton rows={3} />
+          ) : inboxError ? (
+            <ErrorState
+              title="Falha ao carregar avisos"
+              description={inboxError}
+              onRetry={() => setReloadKey((k) => k + 1)}
+            />
+          ) : visibleInboxItems.length === 0 ? (
             <EmptyState
-              title="Nenhum aviso recebido"
-              description="Comunicados da administração, convocações de treino e atualizações de candidatura serão exibidos aqui."
+              title={
+                inboxFilter === 'unread'
+                  ? 'Nenhum aviso não lido'
+                  : 'Nenhum aviso recebido'
+              }
+              description={
+                inboxFilter === 'unread'
+                  ? 'Você já leu todos os comunicados enviados para a sua conta.'
+                  : 'Comunicados da administração, convocações de treino e atualizações de candidatura serão exibidos aqui.'
+              }
             />
           ) : (
             <div className="space-y-2.5">
-              {items.map((n) => (
+              {visibleInboxItems.map((n) => (
                 <article
                   key={n.id}
-                  className={`bg-[#15151A] border rounded-lg p-4 flex flex-col sm:flex-row sm:items-start justify-between gap-4 ${
-                    n.read ? 'border-white/6 opacity-75' : 'border-[#DC172B]/55'
+                  className={`bg-[#15151A] border rounded-lg p-4 sm:p-5 flex flex-col sm:flex-row sm:items-start justify-between gap-4 transition-colors ${
+                    n.read ? 'border-white/8 opacity-80' : 'border-[#DC172B]/55'
                   }`}
                 >
-                  <div className="space-y-1 min-w-0">
-                    <div className="flex flex-wrap items-center gap-2 text-xs text-[#A1A1AA]">
-                      <Bell className="w-3.5 h-3.5 text-[#EF3340]" />
-                      <span className="uppercase text-[11px] font-semibold text-[#D4D4D8]">
-                        {n.category}
+                  <div className="space-y-1.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-[#B4B4C0]">
+                      <Bell
+                        className={`w-3.5 h-3.5 ${n.read ? 'text-[#9292A0]' : 'text-[#EF3340]'}`}
+                      />
+                      <span className="font-semibold text-[#E4E4E7]">
+                        {CATEGORY_LABELS[n.category] || n.category}
                       </span>
-                      <span>·</span>
-                      <span className="font-mono-tabular">{formatFirestoreDate(n.createdAt)}</span>
+                      <span className="text-[#9292A0]">·</span>
+                      <span className="font-mono-tabular text-[#9292A0]">
+                        {formatFirestoreDate(n.createdAt)}
+                      </span>
+                      {!n.read && (
+                        <>
+                          <span className="text-[#9292A0]">·</span>
+                          <span className="text-[#EF3340] font-semibold">Novo</span>
+                        </>
+                      )}
                     </div>
                     <h3 className="text-sm font-bold text-white">{n.title}</h3>
-                    <p className="text-xs text-[#A1A1AA] leading-relaxed whitespace-pre-line">
+                    <p className="text-xs text-[#D4D4D8] leading-relaxed whitespace-pre-line">
                       {n.body}
                     </p>
                   </div>
                   {!n.read && (
                     <button
                       type="button"
+                      disabled={markingId === n.id || markingAllRead}
                       onClick={() => void handleMarkRead(n)}
-                      className="self-start inline-flex items-center gap-1.5 px-3 min-h-[38px] bg-[#202027] hover:bg-[#2B2B35] rounded-md text-xs font-medium text-white shrink-0"
+                      className="self-start inline-flex items-center gap-1.5 px-3 min-h-[38px] bg-[#202027] hover:bg-[#2B2B35] border border-white/12 disabled:opacity-50 rounded-md text-xs font-medium text-white shrink-0 transition-colors"
                     >
-                      <CheckCheck className="w-3.5 h-3.5" /> Marcar lida
+                      <CheckCheck className="w-3.5 h-3.5 text-[#EF3340]" />
+                      {markingId === n.id ? 'Marcando...' : 'Marcar lida'}
                     </button>
                   )}
                 </article>
@@ -420,20 +542,20 @@ export function NotificationsPage() {
       {activeTab === 'compose' && canSendNotices && (
         <section className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
           {/* Coluna esquerda: Lista pesquisável de destinatários elegíveis */}
-          <div className="lg:col-span-6 bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-white/8 pb-3">
+          <div className="lg:col-span-6 bg-[#15151A] border border-white/10 rounded-lg p-5 space-y-4">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-white/10 pb-3">
               <div>
                 <h2 className="text-sm font-bold text-white flex items-center gap-2">
                   <Users className="w-4 h-4 text-[#EF3340]" />
                   Destinatários elegíveis
                 </h2>
-                <p className="text-xs text-[#A1A1AA]">
+                <p className="text-xs text-[#B4B4C0]">
                   {capabilities.isAnyAdmin
                     ? 'Você pode selecionar qualquer integrante ativo da organização.'
                     : 'Você pode selecionar integrantes ativos das equipes sob sua responsabilidade.'}
                 </p>
               </div>
-              <span className="text-xs font-mono-tabular text-white shrink-0">
+              <span className="text-xs font-mono-tabular font-semibold text-white shrink-0">
                 {selectedUids.size} selecionado(s)
               </span>
             </div>
@@ -450,20 +572,20 @@ export function NotificationsPage() {
               <>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <div className="relative">
-                    <Search className="w-4 h-4 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <Search className="w-4 h-4 text-[#9292A0] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
                       type="search"
                       value={recipientSearch}
                       onChange={(e) => setRecipientSearch(e.target.value)}
                       placeholder="Buscar por nick, nome ou código..."
-                      className="w-full min-h-[40px] bg-[#0D0D10] border border-white/10 focus:border-[#DC172B] focus:outline-none rounded-md pl-9 pr-3 text-xs text-white"
+                      className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 focus:border-[#DC172B] focus:outline-none rounded-md pl-9 pr-3 text-xs text-white placeholder:text-[#9292A0]"
                     />
                   </div>
                   <select
                     aria-label="Filtrar destinatários por equipe"
                     value={teamFilter}
                     onChange={(e) => setTeamFilter(e.target.value)}
-                    className="min-h-[40px] bg-[#0D0D10] border border-white/10 rounded-md px-3 text-xs text-white"
+                    className="min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 text-xs text-white"
                   >
                     <option value="all">Todas as equipes elegíveis</option>
                     {eligibleTeams.map((t) => (
@@ -475,7 +597,7 @@ export function NotificationsPage() {
                 </div>
 
                 {/* Ação Selecionar todos com escopo explícito */}
-                <div className="bg-[#0D0D10] border border-white/8 rounded-md p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <div className="bg-[#0D0D10] border border-white/10 rounded-md p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
                   <div className="space-y-0.5">
                     <button
                       type="button"
@@ -486,7 +608,7 @@ export function NotificationsPage() {
                       {allFilteredSelected ? (
                         <CheckSquare className="w-4 h-4 text-[#EF3340]" />
                       ) : (
-                        <Square className="w-4 h-4 text-[#A1A1AA]" />
+                        <Square className="w-4 h-4 text-[#B4B4C0]" />
                       )}
                       {hasActiveFilter
                         ? allFilteredSelected
@@ -496,7 +618,7 @@ export function NotificationsPage() {
                           ? `Desmarcar todos os ${allEligible.length} elegíveis`
                           : `Selecionar todos os ${allEligible.length} elegíveis`}
                     </button>
-                    <p className="text-[11px] text-[#71717A]">
+                    <p className="text-xs text-[#9292A0]">
                       {hasActiveFilter
                         ? `Filtro ativo: "Selecionar todos" aplica-se apenas aos ${filteredRecipients.length} integrante(s) exibido(s) abaixo.`
                         : `Sem filtro ativo: "Selecionar todos" inclui todos os ${allEligible.length} integrante(s) elegível(is).`}
@@ -507,7 +629,7 @@ export function NotificationsPage() {
                     <button
                       type="button"
                       onClick={handleClearSelection}
-                      className="self-start sm:self-center text-[11px] text-[#A1A1AA] hover:text-white underline shrink-0"
+                      className="self-start sm:self-center text-xs text-[#B4B4C0] hover:text-white underline shrink-0"
                     >
                       Limpar seleção ({selectedUids.size})
                     </button>
@@ -515,7 +637,7 @@ export function NotificationsPage() {
                 </div>
 
                 {selectedOutsideFilterCount > 0 && (
-                  <p className="text-[11px] text-amber-300">
+                  <p className="text-xs text-amber-300">
                     Atenção: {selectedOutsideFilterCount} destinatário(s) já selecionado(s) não
                     aparecem no filtro atual, mas continuam incluídos no envio.
                   </p>
@@ -527,7 +649,7 @@ export function NotificationsPage() {
                     description="Ajuste a busca ou o filtro de equipe para selecionar destinatários."
                   />
                 ) : (
-                  <ul className="max-h-[400px] overflow-y-auto divide-y divide-white/6 border border-white/8 rounded-md bg-[#0D0D10]">
+                  <ul className="max-h-[400px] overflow-y-auto divide-y divide-white/8 border border-white/10 rounded-md bg-[#0D0D10]">
                     {filteredRecipients.map((rec) => {
                       const checked = selectedUids.has(rec.uid);
                       const teamLabels = rec.teamIds
@@ -548,12 +670,12 @@ export function NotificationsPage() {
                                   {rec.displayName}
                                 </span>
                                 {rec.code && (
-                                  <span className="text-[11px] font-mono-tabular text-[#71717A] shrink-0">
+                                  <span className="text-xs font-mono-tabular text-[#9292A0] shrink-0">
                                     {rec.code}
                                   </span>
                                 )}
                               </div>
-                              <p className="text-[11px] text-[#A1A1AA] truncate">
+                              <p className="text-xs text-[#B4B4C0] truncate">
                                 {rec.roles.map((r) => ROLE_LABELS[r] || r).join(' · ')}
                                 {teamLabels ? ` · ${teamLabels}` : ''}
                               </p>
@@ -572,9 +694,9 @@ export function NotificationsPage() {
           <div className="lg:col-span-6 space-y-4">
             <form
               onSubmit={handleOpenPreview}
-              className="bg-[#15151A] border border-white/8 rounded-lg p-5 space-y-4"
+              className="bg-[#15151A] border border-white/10 rounded-lg p-5 space-y-4"
             >
-              <h2 className="text-sm font-bold text-white border-b border-white/8 pb-3">
+              <h2 className="text-sm font-bold text-white border-b border-white/10 pb-3">
                 Conteúdo do aviso
               </h2>
 
@@ -593,7 +715,7 @@ export function NotificationsPage() {
                           | 'admin'
                       )
                     }
-                    className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 text-xs text-white"
+                    className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 text-xs text-white"
                   >
                     <option value="system">Comunicado geral</option>
                     <option value="training">Convocação de treino</option>
@@ -616,7 +738,7 @@ export function NotificationsPage() {
                       setShowPreviewConfirm(false);
                     }}
                     placeholder="Ex.: Reunião tática antes das quartas"
-                    className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 text-sm text-white"
+                    className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 text-sm text-white placeholder:text-[#9292A0]"
                   />
                 </label>
               </div>
@@ -636,13 +758,13 @@ export function NotificationsPage() {
                     setShowPreviewConfirm(false);
                   }}
                   placeholder="Escreva uma orientação clara e objetiva..."
-                  className="w-full bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm text-white"
+                  className="w-full bg-[#0D0D10] border border-white/14 rounded-md px-3 py-2 text-sm text-white placeholder:text-[#9292A0]"
                 />
               </label>
 
               {!showPreviewConfirm && (
                 <div className="flex items-center justify-between gap-3 pt-1">
-                  <p className="text-xs text-[#A1A1AA]">
+                  <p className="text-xs text-[#B4B4C0]">
                     Destinatários marcados:{' '}
                     <strong className="font-mono-tabular text-white">{selectedUids.size}</strong>
                   </p>
@@ -661,7 +783,7 @@ export function NotificationsPage() {
             {showPreviewConfirm && (
               <div className="bg-[#0D0D10] border border-[#DC172B]/60 rounded-lg p-5 space-y-4">
                 <div className="space-y-1">
-                  <p className="text-[11px] font-semibold uppercase tracking-wider text-[#EF3340]">
+                  <p className="text-xs font-semibold uppercase tracking-wider text-[#EF3340]">
                     Prévia antes do disparo
                   </p>
                   <h3 className="text-base font-bold text-white">{title}</h3>
@@ -670,14 +792,14 @@ export function NotificationsPage() {
                   </p>
                 </div>
 
-                <div className="border-t border-white/8 pt-3 text-xs space-y-1">
-                  <p className="text-[#A1A1AA]">
+                <div className="border-t border-white/10 pt-3 text-xs space-y-1">
+                  <p className="text-[#B4B4C0]">
                     Total de destinatários:{' '}
                     <strong className="font-mono-tabular text-white">
                       {selectedRecipientsList.length}
                     </strong>
                   </p>
-                  <p className="text-[#71717A] leading-relaxed">
+                  <p className="text-[#9292A0] leading-relaxed">
                     {selectedRecipientsList
                       .slice(0, 8)
                       .map((r) => r.displayName)
@@ -693,7 +815,7 @@ export function NotificationsPage() {
                     type="button"
                     disabled={sending}
                     onClick={() => setShowPreviewConfirm(false)}
-                    className="px-3.5 min-h-[40px] rounded-md bg-[#202027] text-xs font-medium text-[#E4E4E7]"
+                    className="px-3.5 min-h-[40px] rounded-md bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-xs font-medium text-[#E4E4E7]"
                   >
                     Voltar e editar
                   </button>
@@ -718,20 +840,20 @@ export function NotificationsPage() {
             {lastReport && (
               <div className="bg-[#15151A] border border-emerald-500/35 rounded-lg p-4 grid grid-cols-3 gap-3 text-xs">
                 <div>
-                  <p className="text-[#71717A]">Entregues</p>
+                  <p className="text-[#B4B4C0]">Entregues</p>
                   <p className="font-mono-tabular text-lg font-bold text-emerald-400">
                     {lastReport.sentCount}
                   </p>
                 </div>
                 <div>
-                  <p className="text-[#71717A]">Duplicados evitados</p>
+                  <p className="text-[#B4B4C0]">Duplicados evitados</p>
                   <p className="font-mono-tabular text-lg font-bold text-white">
                     {lastReport.duplicateSkippedCount}
                   </p>
                 </div>
                 <div>
-                  <p className="text-[#71717A]">Fora do escopo</p>
-                  <p className="font-mono-tabular text-lg font-bold text-[#A1A1AA]">
+                  <p className="text-[#B4B4C0]">Fora do escopo</p>
+                  <p className="font-mono-tabular text-lg font-bold text-[#B4B4C0]">
                     {lastReport.blockedCount}
                   </p>
                 </div>

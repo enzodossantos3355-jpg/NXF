@@ -23,6 +23,7 @@ import {
   getBrawlSyncStatus,
   getClubHubOverview,
   getCompetitiveAnalyticsSummary,
+  getPublicTeamBrawlStats,
   lookupBrawlPlayerByTag,
   syncBrawlStarsStats,
   testBrawlStarsApiConnection,
@@ -1636,6 +1637,55 @@ export function createApiRouter() {
       res.json(hub);
     }
   );
+
+  // Etapa 6: Estatísticas públicas do Battlelog por equipe (sem detalhes técnicos de 403)
+  router.get('/public/teams/:teamId/stats', async (req: Request, res: Response) => {
+    const { db } = getAdminServices();
+    if (!db) {
+      res.status(503).json({
+        ok: false,
+        error: 'Estatísticas do Battlelog indisponíveis no momento.',
+      });
+      return;
+    }
+
+    const rawTeamId = String(req.params.teamId || '').trim();
+    if (!isValidId(rawTeamId)) {
+      res.status(400).json({ ok: false, error: 'Identificador de equipe inválido.' });
+      return;
+    }
+
+    const rawPeriod = String(req.query.period || 'all');
+    const period: ClubHubPeriod =
+      rawPeriod === '7d' || rawPeriod === '30d' || rawPeriod === '90d' || rawPeriod === 'all'
+        ? rawPeriod
+        : 'all';
+    const mode =
+      typeof req.query.mode === 'string' ? req.query.mode.trim().slice(0, 60) : undefined;
+    const map =
+      typeof req.query.map === 'string' ? req.query.map.trim().slice(0, 80) : undefined;
+
+    try {
+      const result = await getPublicTeamBrawlStats(db, rawTeamId, {
+        period,
+        mode: mode || undefined,
+        map: map || undefined,
+      });
+
+      if (!result.ok) {
+        res.status(result.status).json({ ok: false, error: result.error });
+        return;
+      }
+
+      res.setHeader('Cache-Control', 'public, max-age=60');
+      res.json(result);
+    } catch {
+      res.status(500).json({
+        ok: false,
+        error: 'Não foi possível consultar as estatísticas públicas da equipe.',
+      });
+    }
+  });
 
   // ---------------------------------------------------------------------------
   // NXF Match Tracker (Monitoramento Híbrido de Battlelogs & Fila de Confirmação)

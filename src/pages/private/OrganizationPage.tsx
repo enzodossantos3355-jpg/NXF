@@ -1181,19 +1181,19 @@ export function OrganizationPage() {
 
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
             <div className="bg-[#0D0D10] border border-white/8 rounded p-3">
-              <p className="text-[#71717A] text-[11px]">Código NXF</p>
+              <p className="text-[#9292A0] text-[11px]">Código NXF</p>
               <p className="font-mono-tabular font-semibold text-white mt-0.5">
                 {createdCredentials.code}
               </p>
             </div>
             <div className="bg-[#0D0D10] border border-white/8 rounded p-3">
-              <p className="text-[#71717A] text-[11px]">Login</p>
+              <p className="text-[#9292A0] text-[11px]">Login</p>
               <p className="font-mono-tabular text-white mt-0.5 break-all">
                 {createdCredentials.loginEmail}
               </p>
             </div>
             <div className="bg-[#0D0D10] border border-white/8 rounded p-3">
-              <p className="text-[#71717A] text-[11px]">Senha temporária</p>
+              <p className="text-[#9292A0] text-[11px]">Senha temporária</p>
               <p className="font-mono-tabular font-semibold text-[#EF3340] mt-0.5 select-all">
                 {createdCredentials.temporaryPassword}
               </p>
@@ -1323,10 +1323,10 @@ export function OrganizationPage() {
                   value={newTeamName}
                   onChange={(e) => setNewTeamName(e.target.value)}
                   placeholder="Ex.: NXF Alpha"
-                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 focus:border-[#DC172B] focus:outline-none rounded-md px-3 text-sm text-white placeholder:text-[#71717A]"
+                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 focus:border-[#DC172B] focus:outline-none rounded-md px-3 text-sm text-white placeholder:text-[#9292A0]"
                 />
                 {newTeamName.trim() && (
-                  <span className="block text-[11px] text-[#71717A] font-mono-tabular">
+                  <span className="block text-[11px] text-[#9292A0] font-mono-tabular">
                     ID gerado: {slugifyTeamId(newTeamName) || '—'}
                   </span>
                 )}
@@ -1342,7 +1342,7 @@ export function OrganizationPage() {
                   value={newTeamCategory}
                   onChange={(e) => setNewTeamCategory(e.target.value)}
                   placeholder="Ex.: Principal, Academy, Série A"
-                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 focus:border-[#DC172B] focus:outline-none rounded-md px-3 text-sm text-white placeholder:text-[#71717A]"
+                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 focus:border-[#DC172B] focus:outline-none rounded-md px-3 text-sm text-white placeholder:text-[#9292A0]"
                 />
               </label>
             </div>
@@ -1357,7 +1357,7 @@ export function OrganizationPage() {
                 value={newTeamDesc}
                 onChange={(e) => setNewTeamDesc(e.target.value)}
                 placeholder="Objetivo competitivo, liga ou divisão da equipe."
-                className="w-full bg-[#0D0D10] border border-white/12 focus:border-[#DC172B] focus:outline-none rounded-md px-3 py-2 text-sm text-white placeholder:text-[#71717A]"
+                className="w-full bg-[#0D0D10] border border-white/12 focus:border-[#DC172B] focus:outline-none rounded-md px-3 py-2 text-sm text-white placeholder:text-[#9292A0]"
               />
             </label>
 
@@ -1468,7 +1468,7 @@ export function OrganizationPage() {
                   value={regEmail}
                   onChange={(e) => setRegEmail(e.target.value)}
                   placeholder="Se vazio, usa acesso por código NXF"
-                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 focus:border-[#DC172B] focus:outline-none rounded-md px-3 text-sm text-white placeholder:text-[#71717A]"
+                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 focus:border-[#DC172B] focus:outline-none rounded-md px-3 text-sm text-white placeholder:text-[#9292A0]"
                 />
               </label>
 
@@ -1482,7 +1482,7 @@ export function OrganizationPage() {
                   value={regBrawlTag}
                   onChange={(e) => setRegBrawlTag(e.target.value.toUpperCase())}
                   placeholder="#ABC1234"
-                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 focus:border-[#DC172B] focus:outline-none rounded-md px-3 text-sm font-mono-tabular uppercase text-white placeholder:text-[#71717A]"
+                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 focus:border-[#DC172B] focus:outline-none rounded-md px-3 text-sm font-mono-tabular uppercase text-white placeholder:text-[#9292A0]"
                 />
               </label>
 
@@ -1579,7 +1579,7 @@ export function OrganizationPage() {
                   value={inviteCode}
                   onChange={(e) => setInviteCode(e.target.value.toUpperCase())}
                   placeholder="#ABC1234"
-                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 focus:border-[#DC172B] focus:outline-none rounded-md px-3 text-sm font-mono-tabular uppercase text-white placeholder:text-[#71717A]"
+                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 focus:border-[#DC172B] focus:outline-none rounded-md px-3 text-sm font-mono-tabular uppercase text-white placeholder:text-[#9292A0]"
                 />
               </label>
 
@@ -1697,13 +1697,13 @@ export function OrganizationPage() {
                   </div>
 
                   <div className="relative">
-                    <Search className="w-4 h-4 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <Search className="w-4 h-4 text-[#9292A0] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                     <input
                       type="search"
                       value={teamSearch}
                       onChange={(e) => setTeamSearch(e.target.value)}
                       placeholder="Buscar por nome, categoria ou ID..."
-                      className="w-full min-h-[40px] bg-[#0D0D10] border border-white/10 focus:border-[#DC172B] focus:outline-none rounded-md pl-9 pr-3 text-xs text-white placeholder:text-[#71717A]"
+                      className="w-full min-h-[40px] bg-[#0D0D10] border border-white/10 focus:border-[#DC172B] focus:outline-none rounded-md pl-9 pr-3 text-xs text-white placeholder:text-[#9292A0]"
                     />
                   </div>
 
@@ -1800,7 +1800,7 @@ export function OrganizationPage() {
                                     ? '1 membro'
                                     : `${count} membros`}
                               </p>
-                              <p className="text-[11px] text-[#71717A] font-mono-tabular">
+                              <p className="text-[11px] text-[#9292A0] font-mono-tabular">
                                 {team.id}
                               </p>
                             </div>
@@ -1824,7 +1824,7 @@ export function OrganizationPage() {
                     <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4 border-b border-white/8 pb-4">
                       <div className="space-y-1 min-w-0">
                         <div className="flex flex-wrap items-center gap-2 text-xs text-[#A1A1AA]">
-                          <span className="font-mono-tabular text-[#71717A]">
+                          <span className="font-mono-tabular text-[#9292A0]">
                             ID: {selectedTeam.id}
                           </span>
                           <span>·</span>
@@ -1834,7 +1834,7 @@ export function OrganizationPage() {
                             {resolveTeamVisibility(selectedTeam) === 'public' ? (
                               <Eye className="w-3.5 h-3.5 text-emerald-400" />
                             ) : (
-                              <EyeOff className="w-3.5 h-3.5 text-[#71717A]" />
+                              <EyeOff className="w-3.5 h-3.5 text-[#9292A0]" />
                             )}
                             {formatTeamVisibilityLabel(selectedTeam)}
                           </span>
@@ -1981,7 +1981,7 @@ export function OrganizationPage() {
                                 key={String(label)}
                                 className="bg-[#15151A] border border-white/8 rounded px-3 py-2"
                               >
-                                <p className="text-[11px] text-[#71717A]">{label}</p>
+                                <p className="text-[11px] text-[#9292A0]">{label}</p>
                                 <p className="font-mono-tabular font-bold text-white">{val}</p>
                               </div>
                             ))}
@@ -2129,7 +2129,7 @@ export function OrganizationPage() {
                                 ) : (
                                   <div className="max-h-40 overflow-y-auto divide-y divide-white/6 bg-[#15151A] border border-white/8 rounded-md">
                                     {filteredDirectory.length === 0 ? (
-                                      <p className="p-3 text-xs text-[#71717A]">
+                                      <p className="p-3 text-xs text-[#9292A0]">
                                         Nenhum integrante encontrado para a busca.
                                       </p>
                                     ) : (
@@ -2148,7 +2148,7 @@ export function OrganizationPage() {
                                               </span>
                                             )}
                                           </span>
-                                          <span className="font-mono-tabular text-[11px] text-[#71717A] shrink-0">
+                                          <span className="font-mono-tabular text-[11px] text-[#9292A0] shrink-0">
                                             {m.code || m.brawlTag || m.uid.slice(0, 8)}
                                           </span>
                                         </button>
@@ -2234,7 +2234,7 @@ export function OrganizationPage() {
                                       </p>
                                       <p className="text-xs text-[#A1A1AA]">
                                         {formatTeamRoleLabel(m.roleInTeam)} ·{' '}
-                                        <span className="font-mono-tabular text-[#71717A]">
+                                        <span className="font-mono-tabular text-[#9292A0]">
                                           {m.uid}
                                         </span>
                                       </p>
@@ -2363,7 +2363,7 @@ export function OrganizationPage() {
               <p className="font-mono-tabular text-2xl font-bold text-white mt-1">
                 {sportingMembersCount}
               </p>
-              <p className="text-[11px] text-[#71717A] mt-0.5">
+              <p className="text-[11px] text-[#9292A0] mt-0.5">
                 Jogadores, comissão técnica, gestores de elenco e admins que também jogam.
               </p>
             </div>
@@ -2372,7 +2372,7 @@ export function OrganizationPage() {
               <p className="font-mono-tabular text-2xl font-bold text-white mt-1">
                 {adminOnlyMembersCount}
               </p>
-              <p className="text-[11px] text-[#71717A] mt-0.5">
+              <p className="text-[11px] text-[#9292A0] mt-0.5">
                 Dispensam Brawl Tag e ficam fora das rotinas de sincronização esportiva.
               </p>
             </div>
@@ -2381,7 +2381,7 @@ export function OrganizationPage() {
               <p className="font-mono-tabular text-2xl font-bold text-white mt-1">
                 {activeMembers.length}
               </p>
-              <p className="text-[11px] text-[#71717A] mt-0.5">
+              <p className="text-[11px] text-[#9292A0] mt-0.5">
                 Inclui todos os cargos ativos na organização.
               </p>
             </div>
@@ -2390,7 +2390,7 @@ export function OrganizationPage() {
           <div className="bg-[#15151A] border border-white/8 rounded-lg p-4 space-y-4">
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
               <div className="relative flex-1 max-w-md">
-                <Search className="w-4 h-4 text-[#71717A] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <Search className="w-4 h-4 text-[#9292A0] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="search"
                   value={membersSearch}
@@ -2453,7 +2453,7 @@ export function OrganizationPage() {
               <div className="overflow-x-auto">
                 <table className="w-full text-xs">
                   <thead>
-                    <tr className="text-[#71717A] border-b border-white/8">
+                    <tr className="text-[#9292A0] border-b border-white/8">
                       <th className="py-2.5 px-3 text-left">Integrante</th>
                       <th className="py-2.5 px-3 text-left">Cargos e Perfil</th>
                       <th className="py-2.5 px-3 text-left">Equipes</th>
@@ -2473,7 +2473,7 @@ export function OrganizationPage() {
                           <td className="py-3 px-3">
                             <p className="font-semibold text-white">{user.displayName}</p>
                             <p className="text-[11px] text-[#A1A1AA]">{user.fullName}</p>
-                            <p className="text-[11px] font-mono-tabular text-[#71717A]">
+                            <p className="text-[11px] font-mono-tabular text-[#9292A0]">
                               {user.code}
                             </p>
                           </td>
@@ -2481,7 +2481,7 @@ export function OrganizationPage() {
                             <p className="text-[#E4E4E7]">
                               {user.roles.map((r) => ROLE_LABELS[r] || r).join(' · ')}
                             </p>
-                            <p className="text-[11px] text-[#71717A]">
+                            <p className="text-[11px] text-[#9292A0]">
                               {adminOnly
                                 ? 'Perfil exclusivamente administrativo'
                                 : 'Participação esportiva ativa'}
@@ -2492,7 +2492,7 @@ export function OrganizationPage() {
                           </td>
                           <td className="py-3 px-3 font-mono-tabular">
                             {adminOnly ? (
-                              <span className="text-[#71717A] font-sans">
+                              <span className="text-[#9292A0] font-sans">
                                 Opcional (fora da sync)
                               </span>
                             ) : (
@@ -2502,7 +2502,7 @@ export function OrganizationPage() {
                           {canManageMembers && (
                             <td className="py-3 px-3 text-right">
                               {isPrimary || isSelf ? (
-                                <span className="text-[11px] text-[#71717A]">
+                                <span className="text-[11px] text-[#9292A0]">
                                   {isPrimary ? 'Protegido (Principal)' : 'Sua conta'}
                                 </span>
                               ) : (
@@ -2606,7 +2606,7 @@ export function OrganizationPage() {
             <div className="overflow-x-auto">
               <table className="w-full text-xs">
                 <thead>
-                  <tr className="text-[#71717A] border-b border-white/8">
+                  <tr className="text-[#9292A0] border-b border-white/8">
                     <th className="py-2.5 px-3 text-left">Código convidado</th>
                     <th className="py-2.5 px-3 text-left">Cargo e Equipe</th>
                     <th className="py-2.5 px-3 text-left">Status</th>
@@ -2637,7 +2637,7 @@ export function OrganizationPage() {
                               ? 'text-amber-300 font-semibold'
                               : inv.status === 'accepted'
                                 ? 'text-emerald-400 font-medium'
-                                : 'text-[#71717A]'
+                                : 'text-[#9292A0]'
                           }
                         >
                           {INVITATION_STATUS_LABELS[inv.status] || inv.status}
@@ -2657,7 +2657,7 @@ export function OrganizationPage() {
                             Cancelar convite
                           </button>
                         ) : (
-                          <span className="text-[11px] text-[#71717A]">—</span>
+                          <span className="text-[11px] text-[#9292A0]">—</span>
                         )}
                       </td>
                     </tr>

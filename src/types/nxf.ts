@@ -318,6 +318,7 @@ export interface Match {
   maps?: Array<{ mode: string; map: string; winner?: 'nxf' | 'opponent' }>;
   games?: MatchGame[];
   lineupUids?: string[];
+  streamUrl?: string;
   isPublic: boolean;
   enteredBy: string;
   createdAt?: unknown;
@@ -774,4 +775,51 @@ export interface ClubHubResponse {
     topBrawlers: BrawlerStatSummary[];
   } | null;
 }
+
+export interface PublicTeamAuthorizedMember {
+  uid: string;
+  nickname: string;
+  publicRole: string;
+  roleInTeam: TeamMemberRole;
+  avatarUrl: string | null;
+  brawlTag: string | null;
+  trophies: number | null;
+  victories3v3: number | null;
+  analyzedBattles: number;
+  winRate: number;
+}
+
+export interface PublicTeamStatsResponse {
+  ok: true;
+  teamId: string;
+  teamName: string;
+  source: 'battlelog';
+  generatedAt: string;
+  lastUpdatedAt: string | null;
+  usingCachedData: boolean;
+  minSampleForFilters: number;
+  totalSampleBattles: number;
+  filteredSampleBattles: number;
+  hasSufficientPublicData: boolean;
+  filters: {
+    period: ClubHubPeriod;
+    mode: string;
+    map: string;
+    availableModes: string[];
+    availableMaps: string[];
+  };
+  summary: {
+    analyzedBattles: number;
+    squadBattles: number;
+    wins: number;
+    losses: number;
+    draws: number;
+    winRate: number;
+  };
+  topModes: ModeStatSummary[];
+  topMaps: MapStatSummary[];
+  topBrawlers: BrawlerStatSummary[];
+  authorizedRoster: PublicTeamAuthorizedMember[];
+}
+
 

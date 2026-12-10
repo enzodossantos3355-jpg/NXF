@@ -1,6 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
-import { ArrowRight, CalendarClock, Check, Clock, Plus, X } from 'lucide-react';
+import {
+  ArrowRight,
+  Ban,
+  CalendarClock,
+  Check,
+  CheckCircle2,
+  Clock,
+  Plus,
+  RotateCcw,
+  X,
+} from 'lucide-react';
 import {
   addDoc,
   collection,
@@ -18,7 +28,7 @@ import { db } from '../../lib/firebase';
 import { useAuth } from '../../context/AuthContext';
 import { formatFirestoreDate } from '../../lib/permissions';
 import { isDuplicateTrainingCandidate } from '../../lib/competitiveHelpers';
-import { EmptyState, LoadingSkeleton } from '../../components/common/StateViews';
+import { EmptyState, ErrorState, LoadingSkeleton } from '../../components/common/StateViews';
 import {
   AdminFeedbackBanner,
   AdminPageHeader,
@@ -38,14 +48,28 @@ const COACH_STATUS_LABELS: Record<Attendance['coachVerifiedStatus'], string> = {
   justified: 'Justificada',
 };
 
+const TRAINING_STATUS_LABELS: Record<Training['status'], string> = {
+  scheduled: 'Agendado',
+  completed: 'Concluído',
+  cancelled: 'Cancelado',
+};
+
 function toMillis(ts: unknown): number {
   if (!ts) return 0;
   if (typeof ts === 'number') return ts;
   if (ts instanceof Date) return ts.getTime();
-  if (typeof ts === 'object' && 'toMillis' in ts && typeof (ts as { toMillis: unknown }).toMillis === 'function') {
+  if (
+    typeof ts === 'object' &&
+    'toMillis' in ts &&
+    typeof (ts as { toMillis: unknown }).toMillis === 'function'
+  ) {
     return (ts as { toMillis: () => number }).toMillis();
   }
-  if (typeof ts === 'object' && 'seconds' in ts && typeof (ts as { seconds: unknown }).seconds === 'number') {
+  if (
+    typeof ts === 'object' &&
+    'seconds' in ts &&
+    typeof (ts as { seconds: unknown }).seconds === 'number'
+  ) {
     return (ts as { seconds: number }).seconds * 1000;
   }
   return 0;
@@ -81,8 +105,15 @@ export function TrainingsPage() {
   const [durationMinutes, setDurationMinutes] = useState(90);
   const [scheduling, setScheduling] = useState(false);
 
-  // Estado de justificativa isolado por treino
+  // Estado de justificativa, ciclo de vida e feedback isolado por treino
   const [justificationByTraining, setJustificationByTraining] = useState<Record<string, string>>({});
+  const [savingTrainingId, setSavingTrainingId] = useState<string | null>(null);
+  const [updatingStatusId, setUpdatingStatusId] = useState<string | null>(null);
+  const [saveStatusByTraining, setSaveStatusByTraining] = useState<
+    Record<string, { status: 'saved' | 'error'; message: string }>
+  >({});
+  const [loadError, setLoadError] = useState('');
+  const [reloadKey, setReloadKey] = useState(0);
   const [feedback, setFeedback] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -98,9 +129,9 @@ export function TrainingsPage() {
     capabilities.permissions.includes('teams.manage') ||
     capabilities.permissions.includes('trainings.manage');
 
+  // 1) Carrega equipes e vínculos ativos (para o próprio membro e/ou elencos sob gestão)
   useEffect(() => {
     if (!firebaseUser) return;
-    setLoading(true);
 
     const u1 = onSnapshot(
       collection(db, 'teams'),
@@ -114,7 +145,51 @@ export function TrainingsPage() {
       () => {}
     );
 
-    const scopedTeamIds = capabilities.teamIds.slice(0, 10);
+    const membershipQuery = canManageTrainings
+      ? query(collection(db, 'teamMemberships'), where('status', '==', 'active'))
+      : query(
+          collection(db, 'teamMemberships'),
+          where('uid', '==', firebaseUser.uid),
+          where('status', '==', 'active')
+        );
+
+    const u4 = onSnapshot(
+      membershipQuery,
+      (s) =>
+        setMemberships(
+          s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TeamMembership, 'id'>) }))
+        ),
+      () => {}
+    );
+
+    return () => {
+      u1();
+      u4();
+    };
+  }, [firebaseUser, canManageTrainings, reloadKey]);
+
+  // Combina capabilities.teamIds + vínculos ativos em teamMemberships para o usuário atual
+  const effectiveTeamIds = useMemo(() => {
+    const ids = new Set<string>(capabilities.teamIds);
+    if (firebaseUser) {
+      memberships.forEach((m) => {
+        if (m.uid === firebaseUser.uid && m.status === 'active') {
+          ids.add(m.teamId);
+        }
+      });
+    }
+    return Array.from(ids);
+  }, [capabilities.teamIds, firebaseUser, memberships]);
+
+  const effectiveTeamIdsKey = effectiveTeamIds.join(',');
+
+  // 2) Carrega treinos e lista de presença conforme escopo efetivo
+  useEffect(() => {
+    if (!firebaseUser) return;
+    setLoading(true);
+    setLoadError('');
+
+    const scopedTeamIds = effectiveTeamIds.slice(0, 10);
     let u2 = () => {};
     if (canListAllTrainings) {
       u2 = onSnapshot(
@@ -123,7 +198,10 @@ export function TrainingsPage() {
           setTrainings(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Training, 'id'>) })));
           setLoading(false);
         },
-        () => setLoading(false)
+        () => {
+          setLoadError('Não foi possível carregar a agenda de treinos no momento.');
+          setLoading(false);
+        }
       );
     } else if (scopedTeamIds.length > 0) {
       u2 = onSnapshot(
@@ -136,7 +214,10 @@ export function TrainingsPage() {
           setTrainings(s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Training, 'id'>) })));
           setLoading(false);
         },
-        () => setLoading(false)
+        () => {
+          setLoadError('Não foi possível consultar os treinos da sua equipe.');
+          setLoading(false);
+        }
       );
     } else {
       setTrainings([]);
@@ -163,30 +244,17 @@ export function TrainingsPage() {
       () => {}
     );
 
-    const u4 = canManageTrainings
-      ? onSnapshot(
-          query(collection(db, 'teamMemberships'), where('status', '==', 'active')),
-          (s) =>
-            setMemberships(
-              s.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<TeamMembership, 'id'>) }))
-            ),
-          () => {}
-        )
-      : () => {};
-
     return () => {
-      u1();
       u2();
       u3();
-      u4();
     };
   }, [
     firebaseUser,
     canListAllTrainings,
-    canManageTrainings,
     capabilities.isManager,
     capabilities.isCoach,
-    capabilities.teamIds,
+    effectiveTeamIdsKey,
+    reloadKey,
   ]);
 
   // Equipes onde o usuário atua especificamente como gestor ou técnico
@@ -203,14 +271,21 @@ export function TrainingsPage() {
         .map((m) => m.teamId)
     );
     if (explicit.size > 0) return explicit;
-    return new Set(capabilities.teamIds);
-  }, [canListAllTrainings, capabilities.teamIds, firebaseUser?.uid, memberships, teams]);
+    return new Set(effectiveTeamIds);
+  }, [canListAllTrainings, effectiveTeamIds, firebaseUser?.uid, memberships, teams]);
 
   // Equipes permitidas no seletor de agendamento
   const schedulableTeams = useMemo(() => {
     if (canListAllTrainings) return teams;
     return teams.filter((t) => managedTeamIds.has(t.id));
   }, [canListAllTrainings, managedTeamIds, teams]);
+
+  // Equipes visíveis nos botões de filtro
+  const visibleFilterTeams = useMemo(() => {
+    if (canListAllTrainings) return teams;
+    const set = new Set(effectiveTeamIds);
+    return teams.filter((t) => set.has(t.id));
+  }, [canListAllTrainings, effectiveTeamIds, teams]);
 
   useEffect(() => {
     if (schedulableTeams.length > 0 && !schedulableTeams.some((t) => t.id === teamId)) {
@@ -306,7 +381,6 @@ export function TrainingsPage() {
       return;
     }
 
-    // Proteção contra duplicidade em reenvio ou clique repetido (mesma equipe, título e janela ±5 min)
     const dupCheck = isDuplicateTrainingCandidate(
       trainings.map((tr) => ({
         id: tr.id,
@@ -369,12 +443,47 @@ export function TrainingsPage() {
     }
   };
 
+  const handleUpdateTrainingStatus = async (
+    training: Training,
+    nextStatus: Training['status']
+  ) => {
+    if (!firebaseUser || updatingStatusId === training.id) return;
+    setUpdatingStatusId(training.id);
+    setErrorMsg('');
+    setFeedback('');
+    try {
+      await updateDoc(doc(db, 'trainings', training.id), {
+        status: nextStatus,
+        updatedAt: serverTimestamp(),
+      });
+      setFeedback(
+        `Sessão "${training.title}" atualizada para ${TRAINING_STATUS_LABELS[nextStatus]}.`
+      );
+    } catch (err) {
+      console.error('Erro ao atualizar status do treino:', err);
+      setErrorMsg(
+        'Não foi possível atualizar o status desta sessão. Verifique suas permissões na equipe.'
+      );
+    } finally {
+      setUpdatingStatusId(null);
+    }
+  };
+
   const handlePlayerConfirmation = async (
     training: Training,
     status: 'confirmed' | 'declined'
   ) => {
-    if (!firebaseUser) return;
+    if (!firebaseUser || savingTrainingId === training.id || training.status !== 'scheduled') {
+      return;
+    }
     setErrorMsg('');
+    setSavingTrainingId(training.id);
+    setSaveStatusByTraining((prev) => {
+      const next = { ...prev };
+      delete next[training.id];
+      return next;
+    });
+
     const docId = `${training.id}_${firebaseUser.uid}`;
     const existingAtt = (attendanceMap[training.id] || []).find(
       (a) => a.uid === firebaseUser.uid
@@ -403,7 +512,15 @@ export function TrainingsPage() {
           updatedAt: serverTimestamp(),
         });
       }
+      const savedMsg =
+        status === 'confirmed'
+          ? 'Presença confirmada e salva.'
+          : 'Ausência justificada salva.';
       setJustificationByTraining((prev) => ({ ...prev, [training.id]: '' }));
+      setSaveStatusByTraining((prev) => ({
+        ...prev,
+        [training.id]: { status: 'saved', message: savedMsg },
+      }));
       setFeedback(
         status === 'confirmed'
           ? `Presença confirmada para "${training.title}".`
@@ -411,7 +528,15 @@ export function TrainingsPage() {
       );
     } catch (err) {
       console.error('Erro ao registrar resposta de presença:', err);
-      setErrorMsg('Não foi possível registrar sua resposta de presença.');
+      const failMsg =
+        'Falha ao salvar sua resposta de presença. Verifique sua conexão ou vínculo na equipe e tente novamente.';
+      setSaveStatusByTraining((prev) => ({
+        ...prev,
+        [training.id]: { status: 'error', message: failMsg },
+      }));
+      setErrorMsg(failMsg);
+    } finally {
+      setSavingTrainingId(null);
     }
   };
 
@@ -464,8 +589,12 @@ export function TrainingsPage() {
       ? list.find((a) => a.uid === firebaseUser.uid)
       : undefined;
     const confirmedCount = list.filter((a) => a.playerStatus === 'confirmed').length;
+    const declinedCount = list.filter((a) => a.playerStatus === 'declined').length;
+    const verifiedPresentCount = list.filter(
+      (a) => a.coachVerifiedStatus === 'present'
+    ).length;
+    const isSessionClosed = tr.status === 'completed' || tr.status === 'cancelled';
 
-    // Mescla registros de presença existentes com elenco ativo da equipe para permitir chamada completa
     const mergedAttendanceRows: Array<{
       key: string;
       uid: string;
@@ -502,6 +631,8 @@ export function TrainingsPage() {
     }
 
     const isFocused = focusedTrainingId === tr.id;
+    const canEditSessionStatus =
+      canCoachThisTraining && (capabilities.isPrimaryAdmin || tr.status !== 'completed');
 
     return (
       <article
@@ -512,97 +643,213 @@ export function TrainingsPage() {
             ? 'border-[#DC172B] ring-1 ring-[#DC172B]/35'
             : isUpcoming
               ? 'border-white/12'
-              : 'border-white/6 opacity-85'
+              : 'border-white/8 opacity-90'
         }`}
       >
         <div className="flex flex-col lg:flex-row lg:items-start justify-between gap-4">
           <div className="space-y-1.5 min-w-0">
             <div className="flex flex-wrap items-center gap-2 text-xs">
               <span className="font-semibold text-[#EF3340]">{tr.teamName || tr.teamId}</span>
-              <span className="text-[#71717A]">·</span>
+              <span className="text-[#9292A0]">·</span>
               <span className="font-mono-tabular text-[#E4E4E7]">
                 {formatFirestoreDate(tr.scheduledAt)}
               </span>
               {tr.durationMinutes ? (
                 <>
-                  <span className="text-[#71717A]">·</span>
-                  <span className="inline-flex items-center gap-1 text-[#A1A1AA] font-mono-tabular">
+                  <span className="text-[#9292A0]">·</span>
+                  <span className="inline-flex items-center gap-1 text-[#B4B4C0] font-mono-tabular">
                     <Clock className="w-3 h-3" /> {tr.durationMinutes} min
                   </span>
                 </>
               ) : null}
-              <span className="text-[#71717A]">·</span>
-              <span className="font-mono-tabular text-[#A1A1AA]">
-                {confirmedCount} confirmado(s)
+              <span className="text-[#9292A0]">·</span>
+              <span
+                className={`font-semibold ${
+                  tr.status === 'completed'
+                    ? 'text-emerald-400'
+                    : tr.status === 'cancelled'
+                      ? 'text-[#9292A0]'
+                      : 'text-[#D4D4D8]'
+                }`}
+              >
+                {TRAINING_STATUS_LABELS[tr.status] || tr.status}
               </span>
             </div>
-            <h3 className="text-lg font-bold text-white">{tr.title}</h3>
+
+            <h3 className="text-lg font-bold text-white leading-snug">{tr.title}</h3>
+
             {tr.objectives && (
-              <p className="text-xs text-[#A1A1AA] leading-relaxed whitespace-pre-line">
+              <p className="text-xs text-[#B4B4C0] leading-relaxed whitespace-pre-line">
                 {tr.objectives}
               </p>
             )}
-            {myAttendance && (
-              <p className="text-xs text-[#E4E4E7]">
-                Sua resposta:{' '}
-                <strong className="text-white">
-                  {PLAYER_STATUS_LABELS[myAttendance.playerStatus]}
-                </strong>
-                {myAttendance.coachVerifiedStatus !== 'unmarked' && (
-                  <span className="text-[#A1A1AA]">
-                    {' '}
-                    · Chamada técnica: {COACH_STATUS_LABELS[myAttendance.coachVerifiedStatus]}
-                  </span>
-                )}
+
+            <p className="text-xs font-mono-tabular text-[#9292A0]">
+              {confirmedCount} confirmado(s) · {declinedCount} ausente(s)
+              {verifiedPresentCount > 0 ? ` · ${verifiedPresentCount} presente(s) na chamada` : ''}
+            </p>
+
+            <p className="text-xs text-[#E4E4E7]">
+              Sua resposta registrada:{' '}
+              <strong
+                className={
+                  myAttendance?.playerStatus === 'confirmed'
+                    ? 'text-emerald-400'
+                    : myAttendance?.playerStatus === 'declined'
+                      ? 'text-amber-400'
+                      : 'text-white'
+                }
+              >
+                {myAttendance
+                  ? PLAYER_STATUS_LABELS[myAttendance.playerStatus]
+                  : isSessionClosed
+                    ? 'Sem resposta registrada'
+                    : 'Aguardando confirmação'}
+              </strong>
+              {myAttendance && myAttendance.coachVerifiedStatus !== 'unmarked' && (
+                <span className="text-[#B4B4C0]">
+                  {' '}
+                  · Chamada técnica: {COACH_STATUS_LABELS[myAttendance.coachVerifiedStatus]}
+                </span>
+              )}
+              {myAttendance?.justification && (
+                <span className="block text-xs text-[#9292A0] mt-0.5">
+                  Justificativa registrada: &quot;{myAttendance.justification}&quot;
+                </span>
+              )}
+            </p>
+
+            {saveStatusByTraining[tr.id] && (
+              <p
+                role="status"
+                className={`text-xs font-medium ${
+                  saveStatusByTraining[tr.id].status === 'saved'
+                    ? 'text-emerald-400'
+                    : 'text-[#EF3340]'
+                }`}
+              >
+                {saveStatusByTraining[tr.id].message}
               </p>
             )}
           </div>
 
-          <div className="flex flex-col sm:flex-row sm:items-center gap-2 shrink-0">
-            <input
-              type="text"
-              value={justificationByTraining[tr.id] || ''}
-              onChange={(e) =>
-                setJustificationByTraining((prev) => ({ ...prev, [tr.id]: e.target.value }))
-              }
-              placeholder="Justificativa (se ausente)"
-              className="min-h-[40px] bg-[#0D0D10] border border-white/10 rounded-md px-3 text-xs text-white placeholder:text-[#71717A]"
-            />
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void handlePlayerConfirmation(tr, 'confirmed')}
-                className="inline-flex items-center gap-1.5 px-3 min-h-[40px] bg-[#202027] hover:bg-emerald-600/80 border border-white/10 text-xs font-semibold text-white rounded-md transition-colors"
-              >
-                <Check className="w-3.5 h-3.5 text-emerald-400" />
-                Confirmar
-              </button>
-              <button
-                type="button"
-                onClick={() => void handlePlayerConfirmation(tr, 'declined')}
-                className="inline-flex items-center gap-1.5 px-3 min-h-[40px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-xs font-medium text-[#A1A1AA] hover:text-white rounded-md transition-colors"
-              >
-                <X className="w-3.5 h-3.5" />
-                Ausência
-              </button>
-            </div>
+          <div className="flex flex-col gap-2.5 shrink-0 w-full lg:w-auto lg:items-end">
+            {!isSessionClosed && (
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full lg:w-auto">
+                <input
+                  type="text"
+                  value={justificationByTraining[tr.id] || ''}
+                  onChange={(e) =>
+                    setJustificationByTraining((prev) => ({
+                      ...prev,
+                      [tr.id]: e.target.value,
+                    }))
+                  }
+                  placeholder="Justificativa (se ausente)"
+                  className="min-h-[44px] sm:min-h-[40px] w-full sm:w-52 bg-[#0D0D10] border border-white/14 rounded-md px-3 text-xs text-white placeholder:text-[#9292A0] focus:border-[#DC172B] focus:outline-none"
+                />
+                <div className="grid grid-cols-2 sm:flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={savingTrainingId === tr.id}
+                    onClick={() => void handlePlayerConfirmation(tr, 'confirmed')}
+                    className={`inline-flex items-center justify-center gap-1.5 px-3 min-h-[44px] sm:min-h-[40px] border text-xs font-semibold rounded-md transition-colors disabled:opacity-50 ${
+                      myAttendance?.playerStatus === 'confirmed'
+                        ? 'bg-emerald-600/25 border-emerald-500/50 text-emerald-200'
+                        : 'bg-[#202027] hover:bg-emerald-600/80 border-white/12 text-white'
+                    }`}
+                  >
+                    <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                    <span>
+                      {savingTrainingId === tr.id
+                        ? 'Salvando...'
+                        : myAttendance?.playerStatus === 'confirmed'
+                          ? 'Confirmado'
+                          : 'Confirmar'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={savingTrainingId === tr.id}
+                    onClick={() => void handlePlayerConfirmation(tr, 'declined')}
+                    className={`inline-flex items-center justify-center gap-1.5 px-3 min-h-[44px] sm:min-h-[40px] border text-xs font-medium rounded-md transition-colors disabled:opacity-50 ${
+                      myAttendance?.playerStatus === 'declined'
+                        ? 'bg-amber-600/20 border-amber-500/50 text-amber-200'
+                        : 'bg-[#202027] hover:bg-[#2B2B35] border-white/12 text-[#B4B4C0] hover:text-white'
+                    }`}
+                  >
+                    <X className="w-3.5 h-3.5 shrink-0" />
+                    <span>Ausência</span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {canEditSessionStatus && (
+              <div className="flex flex-wrap items-center gap-1.5">
+                {tr.status === 'scheduled' && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={updatingStatusId === tr.id}
+                      onClick={() => void handleUpdateTrainingStatus(tr, 'completed')}
+                      className="inline-flex items-center gap-1.5 px-3 min-h-[34px] rounded-md bg-[#202027] hover:bg-emerald-700/70 border border-white/10 text-xs font-medium text-[#E4E4E7] hover:text-white disabled:opacity-50 transition-colors"
+                    >
+                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                      Concluir sessão
+                    </button>
+                    <button
+                      type="button"
+                      disabled={updatingStatusId === tr.id}
+                      onClick={() => void handleUpdateTrainingStatus(tr, 'cancelled')}
+                      className="inline-flex items-center gap-1.5 px-3 min-h-[34px] rounded-md bg-[#202027] hover:bg-[#DC172B]/70 border border-white/10 text-xs font-medium text-[#B4B4C0] hover:text-white disabled:opacity-50 transition-colors"
+                    >
+                      <Ban className="w-3.5 h-3.5" />
+                      Cancelar sessão
+                    </button>
+                  </>
+                )}
+                {tr.status === 'cancelled' && (
+                  <button
+                    type="button"
+                    disabled={updatingStatusId === tr.id}
+                    onClick={() => void handleUpdateTrainingStatus(tr, 'scheduled')}
+                    className="inline-flex items-center gap-1.5 px-3 min-h-[34px] rounded-md bg-[#202027] hover:bg-[#2B2B35] border border-white/12 text-xs font-medium text-white disabled:opacity-50"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5 text-[#EF3340]" />
+                    Reagendar sessão
+                  </button>
+                )}
+                {tr.status === 'completed' && capabilities.isPrimaryAdmin && (
+                  <button
+                    type="button"
+                    disabled={updatingStatusId === tr.id}
+                    onClick={() => void handleUpdateTrainingStatus(tr, 'scheduled')}
+                    className="inline-flex items-center gap-1.5 px-3 min-h-[34px] rounded-md bg-[#202027] hover:bg-[#2B2B35] border border-white/12 text-xs font-medium text-white disabled:opacity-50"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5 text-[#EF3340]" />
+                    Reabrir sessão
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         </div>
 
         {mergedAttendanceRows.length > 0 && (
-          <div className="border-t border-white/8 pt-3 space-y-2">
-            <p className="text-xs font-semibold text-[#A1A1AA]">
+          <div className="border-t border-white/10 pt-3.5 space-y-2">
+            <p className="text-xs font-semibold text-[#B4B4C0]">
               Lista de presença ({mergedAttendanceRows.length})
             </p>
             <div className="space-y-1.5">
               {mergedAttendanceRows.map((att) => (
                 <div
                   key={att.key}
-                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs bg-[#0D0D10] border border-white/6 rounded-md px-3 py-2.5"
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs bg-[#0D0D10] border border-white/8 rounded-md px-3.5 py-2.5"
                 >
                   <div className="space-y-0.5">
                     <span className="font-semibold text-white">{att.nickname}</span>
-                    <span className="text-[#A1A1AA]">
+                    <span className="text-[#B4B4C0]">
                       {' '}
                       · Jogador: {PLAYER_STATUS_LABELS[att.playerStatus]} · Técnico:{' '}
                       <strong className="text-[#E4E4E7]">
@@ -610,8 +857,8 @@ export function TrainingsPage() {
                       </strong>
                     </span>
                     {att.justification && (
-                      <p className="text-[11px] text-[#71717A]">
-                        Justificativa: "{att.justification}"
+                      <p className="text-xs text-[#9292A0]">
+                        Justificativa: &quot;{att.justification}&quot;
                       </p>
                     )}
                   </div>
@@ -632,7 +879,7 @@ export function TrainingsPage() {
                               st
                             )
                           }
-                          className={`px-2.5 min-h-[34px] rounded text-[11px] font-medium transition-colors ${
+                          className={`px-2.5 min-h-[34px] rounded text-xs font-medium transition-colors ${
                             att.coachVerifiedStatus === st
                               ? 'bg-[#DC172B] text-white'
                               : 'bg-[#202027] hover:bg-[#2B2B35] text-[#E4E4E7]'
@@ -701,7 +948,7 @@ export function TrainingsPage() {
             <p className="font-semibold text-white">
               Sessão agendada: {createdTrainingBanner.title}
             </p>
-            <p className="text-[#A1A1AA]">
+            <p className="text-[#B4B4C0]">
               Equipe: {createdTrainingBanner.teamName} · Confirmações do elenco e chamada técnica já disponíveis abaixo.
             </p>
           </div>
@@ -716,7 +963,7 @@ export function TrainingsPage() {
             </button>
             <Link
               to={`/painel/organizacao?tab=teams&team=${encodeURIComponent(createdTrainingBanner.teamId)}`}
-              className="inline-flex items-center gap-1.5 px-3 min-h-[38px] rounded-md bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-[#E4E4E7] font-medium"
+              className="inline-flex items-center gap-1.5 px-3 min-h-[38px] rounded-md bg-[#202027] hover:bg-[#2B2B35] border border-white/12 text-[#E4E4E7] font-medium"
             >
               Voltar ao elenco
             </Link>
@@ -724,7 +971,7 @@ export function TrainingsPage() {
               type="button"
               onClick={() => setCreatedTrainingBanner(null)}
               aria-label="Fechar atalho da sessão"
-              className="p-1.5 text-[#A1A1AA] hover:text-white"
+              className="p-1.5 text-[#B4B4C0] hover:text-white"
             >
               <X className="w-4 h-4" />
             </button>
@@ -735,7 +982,7 @@ export function TrainingsPage() {
       {/* Formulário sob demanda: Agendar treino */}
       {showScheduleForm && canManageTrainings && schedulableTeams.length > 0 && (
         <section className="bg-[#15151A] border border-white/12 rounded-lg p-5 space-y-4">
-          <div className="flex items-center justify-between gap-3 border-b border-white/8 pb-3">
+          <div className="flex items-center justify-between gap-3 border-b border-white/10 pb-3">
             <div className="flex items-center gap-2">
               <CalendarClock className="w-4 h-4 text-[#EF3340]" />
               <h2 className="text-base font-bold text-white">Agendar treino</h2>
@@ -744,7 +991,7 @@ export function TrainingsPage() {
               type="button"
               onClick={() => setShowScheduleForm(false)}
               aria-label="Fechar formulário de agendamento"
-              className="p-2 text-[#A1A1AA] hover:text-white"
+              className="p-2 text-[#B4B4C0] hover:text-white rounded-md hover:bg-white/5"
             >
               <X className="w-4 h-4" />
             </button>
@@ -757,7 +1004,7 @@ export function TrainingsPage() {
                 <select
                   value={teamId}
                   onChange={(e) => setTeamId(e.target.value)}
-                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 text-xs text-white"
+                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 text-xs text-white"
                 >
                   {schedulableTeams.map((t) => (
                     <option key={t.id} value={t.id}>
@@ -774,7 +1021,7 @@ export function TrainingsPage() {
                   required
                   value={datePart}
                   onChange={(e) => setDatePart(e.target.value)}
-                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 text-xs font-mono-tabular text-white"
+                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 text-xs font-mono-tabular text-white"
                 />
               </label>
 
@@ -785,7 +1032,7 @@ export function TrainingsPage() {
                   required
                   value={timePart}
                   onChange={(e) => setTimePart(e.target.value)}
-                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 text-xs font-mono-tabular text-white"
+                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 text-xs font-mono-tabular text-white"
                 />
               </label>
 
@@ -798,7 +1045,7 @@ export function TrainingsPage() {
                   step={15}
                   value={durationMinutes}
                   onChange={(e) => setDurationMinutes(Number(e.target.value))}
-                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 text-xs font-mono-tabular text-white"
+                  className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 text-xs font-mono-tabular text-white"
                 />
               </label>
             </div>
@@ -813,7 +1060,7 @@ export function TrainingsPage() {
                 value={title}
                 onChange={(e) => setTitle(e.target.value)}
                 placeholder="Ex.: Scrim MD5 — Zona Estratégica e Draft"
-                className="w-full min-h-[42px] bg-[#0D0D10] border border-white/12 rounded-md px-3 text-sm text-white"
+                className="w-full min-h-[42px] bg-[#0D0D10] border border-white/14 rounded-md px-3 text-sm text-white placeholder:text-[#9292A0]"
               />
             </label>
 
@@ -825,7 +1072,7 @@ export function TrainingsPage() {
                 value={objectives}
                 onChange={(e) => setObjectives(e.target.value)}
                 placeholder="Mapas priorizados, composições de teste e metas da sessão..."
-                className="w-full bg-[#0D0D10] border border-white/12 rounded-md px-3 py-2 text-sm text-white"
+                className="w-full bg-[#0D0D10] border border-white/14 rounded-md px-3 py-2 text-sm text-white placeholder:text-[#9292A0]"
               />
             </label>
 
@@ -833,7 +1080,7 @@ export function TrainingsPage() {
               <button
                 type="button"
                 onClick={() => setShowScheduleForm(false)}
-                className="px-4 min-h-[42px] bg-[#202027] text-xs font-medium text-[#A1A1AA] hover:text-white rounded-md"
+                className="px-4 min-h-[42px] bg-[#202027] hover:bg-[#2B2B35] border border-white/10 text-xs font-medium text-[#E4E4E7] rounded-md"
               >
                 Cancelar
               </button>
@@ -849,44 +1096,64 @@ export function TrainingsPage() {
         </section>
       )}
 
-      {/* Filtro rápido por equipe */}
-      {teams.length > 1 && (
+      {/* Filtro rápido por equipe (restrito às equipes visíveis pelo usuário) */}
+      {visibleFilterTeams.length > 1 && (
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               onClick={() => setFilterTeamId('all')}
-              className={`px-3 min-h-[36px] rounded text-xs font-medium ${
+              className={`px-3.5 min-h-[38px] rounded-md text-xs font-medium transition-colors ${
                 filterTeamId === 'all'
                   ? 'bg-[#DC172B] text-white'
-                  : 'bg-[#15151A] text-[#A1A1AA] border border-white/8 hover:text-white'
+                  : 'bg-[#15151A] text-[#B4B4C0] border border-white/10 hover:text-white'
               }`}
             >
               Todas as equipes
             </button>
-            {teams.map((t) => (
+            {visibleFilterTeams.map((t) => (
               <button
                 key={t.id}
                 type="button"
                 onClick={() => setFilterTeamId(t.id)}
-                className={`px-3 min-h-[36px] rounded text-xs font-medium ${
+                className={`px-3.5 min-h-[38px] rounded-md text-xs font-medium transition-colors ${
                   filterTeamId === t.id
                     ? 'bg-[#DC172B] text-white'
-                    : 'bg-[#15151A] text-[#A1A1AA] border border-white/8 hover:text-white'
+                    : 'bg-[#15151A] text-[#B4B4C0] border border-white/10 hover:text-white'
                 }`}
               >
                 {t.name}
               </button>
             ))}
           </div>
-          <span className="text-xs font-mono-tabular text-[#71717A]">
+          <span className="text-xs font-mono-tabular text-[#9292A0]">
             {upcomingTrainings.length} próximo(s) · {pastTrainings.length} anterior(es)
           </span>
         </div>
       )}
 
-      {loading ? (
+      {loadError ? (
+        <ErrorState
+          title="Falha ao consultar agenda de treinos"
+          description={loadError}
+          onRetry={() => setReloadKey((k) => k + 1)}
+        />
+      ) : loading ? (
         <LoadingSkeleton rows={3} />
+      ) : !canListAllTrainings && effectiveTeamIds.length === 0 ? (
+        <EmptyState
+          title="Você ainda não está vinculado a uma equipe"
+          description="Os treinos e confirmações de presença são organizados por equipe. Assim que a gerência ou administração vincular sua conta a um elenco ativo, sua agenda aparecerá aqui."
+          action={
+            <Link
+              to="/painel/perfil"
+              className="inline-flex items-center gap-1.5 px-4 min-h-[42px] bg-[#202027] hover:bg-[#DC172B] text-xs font-semibold text-white rounded-md transition-colors"
+            >
+              <span>Ver meu perfil</span>
+              <ArrowRight className="w-3.5 h-3.5" />
+            </Link>
+          }
+        />
       ) : filteredTrainings.length === 0 ? (
         <EmptyState
           title="Nenhum treino agendado"
@@ -896,7 +1163,7 @@ export function TrainingsPage() {
               <button
                 type="button"
                 onClick={() => setShowScheduleForm(true)}
-                className="inline-flex items-center gap-2 px-4 min-h-[40px] bg-[#DC172B] hover:bg-[#EF3340] text-xs font-semibold text-white rounded-md"
+                className="inline-flex items-center gap-2 px-4 min-h-[42px] bg-[#DC172B] hover:bg-[#EF3340] text-xs font-semibold text-white rounded-md"
               >
                 <Plus className="w-4 h-4" />
                 Agendar treino
@@ -911,7 +1178,7 @@ export function TrainingsPage() {
               Próximas sessões ({upcomingTrainings.length})
             </h2>
             {upcomingTrainings.length === 0 ? (
-              <div className="bg-[#15151A] border border-white/8 rounded-lg p-5 text-xs text-[#A1A1AA]">
+              <div className="bg-[#15151A] border border-white/10 rounded-lg p-5 text-xs text-[#B4B4C0]">
                 Nenhuma sessão futura agendada no filtro atual.
               </div>
             ) : (
@@ -923,8 +1190,8 @@ export function TrainingsPage() {
 
           {pastTrainings.length > 0 && (
             <section className="space-y-3">
-              <h2 className="font-display text-lg font-bold text-[#A1A1AA]">
-                Sessões anteriores ({pastTrainings.length})
+              <h2 className="font-display text-lg font-bold text-[#B4B4C0]">
+                Sessões anteriores e encerradas ({pastTrainings.length})
               </h2>
               <div className="space-y-3">
                 {pastTrainings.map((tr) => renderTrainingCard(tr, false))}
